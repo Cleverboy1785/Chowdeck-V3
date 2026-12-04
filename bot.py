@@ -97,6 +97,103 @@ WHITELIST_FILE = _data_file("whitelist.json")
 INVITE_CODES_FILE = _data_file("invite_codes.json")
 USERS_FILE = _data_file("users.json")
 
+
+ACTIVITY_LOGS_FILE = _data_file("activity_logs.json")
+_admin_input_state = {}
+
+def record_activity(action_type, chat_str, details=""):
+    try:
+        logs = load_json(ACTIVITY_LOGS_FILE)
+        if not isinstance(logs, list):
+            logs = []
+        entry = {
+            "timestamp": time.time(),
+            "chat_str": str(chat_str),
+            "action": str(action_type),
+            "details": str(details)
+        }
+        logs.insert(0, entry)
+        if len(logs) > 200:
+            logs = logs[:200]
+        save_json(ACTIVITY_LOGS_FILE, logs)
+
+        st = load_json(STATE_FILE)
+        if ADMIN_CHAT_ID and st.get("live_alerts", True):
+            spawn_bg(send_telegram(
+                ADMIN_CHAT_ID,
+                f"🔔 *Live Activity Alert*\n\n• *Action*: `{action_type}`\n• *User*: `{chat_str}`\n• *Details*: {details}"
+            ))
+    except Exception as e:
+        print(f"[activity] error recording log: {e}", flush=True)
+
+def get_admin_metrics():
+    users = load_json(USERS_FILE)
+    total_users = len(users)
+    active_subs = 0
+    lifetime_vip = 0
+    blocked_users = 0
+    now = time.time()
+    for u in users.values():
+        if u.get("is_blocked"):
+            blocked_users += 1
+        pt = u.get("plan_type", "none")
+        exp = u.get("expires_at")
+        if pt == "lifetime":
+            lifetime_vip += 1
+        elif exp and exp > now:
+            active_subs += 1
+
+    tokens_db = load_json(TOKENS_FILE)
+    total_slots = sum(len(slots) for slots in tokens_db.values())
+
+    portfolio = load_json(PORTFOLIO_FILE)
+    total_claims = sum(len(bucket.get("items", [])) for bucket in portfolio.values())
+
+    db_status = "Connected 🟢" if DATABASE_URL and _pg_conn() else ("Not Configured ⚪" if not DATABASE_URL else "Error 🔴")
+    proxy_status = "Configured 🟢" if PROXY_URL else "Not Set ⚪"
+
+    return {
+        "total_users": total_users,
+        "active_subs": active_subs,
+        "lifetime_vip": lifetime_vip,
+        "blocked_users": blocked_users,
+        "total_slots": total_slots,
+        "total_claims": total_claims,
+        "db_status": db_status,
+        "proxy_status": proxy_status
+    }
+
+async def render_admin_dashboard(chat_id, message_id=None):
+    m = get_admin_metrics()
+    st = load_json(STATE_FILE)
+    alerts_on = st.get("live_alerts", True)
+
+    text = (
+        "👑 *Admin Command Center*\n\n"
+        f"• *Registered Users*: `{m['total_users']}`\n"
+        f"• *Active Subs (Trial/Monthly)*: `{m['active_subs']}`\n"
+        f"• *Lifetime VIPs*: `{m['lifetime_vip']}`\n"
+        f"• *Suspended Users*: `{m['blocked_users']}`\n"
+        f"• *Linked Chowdeck Slots*: `{m['total_slots']}`\n"
+        f"• *Total Claims Recorded*: `{m['total_claims']}`\n\n"
+        f"• *Database*: {m['db_status']}\n"
+        f"• *Proxy (PROXY_URL)*: {m['proxy_status']}\n"
+        f"• *Live Alerts*: {'🔔 ON' if alerts_on else '🔕 OFF'}"
+    )
+    kb = {
+        "inline_keyboard": [
+            [{"text": "📢 Broadcast", "callback_data": "adm:broadcast"}, {"text": "🎁 Manage User Pass", "callback_data": "adm:user_pass"}],
+            [{"text": "🎟️ Promo Codes", "callback_data": "adm:codes"}, {"text": "🚫 Ban / Unban", "callback_data": "adm:ban_menu"}],
+            [{"text": "🕵️ Inspect User & Logs", "callback_data": "adm:activity"}, {"text": f"🔔 Live Alerts: {'ON' if alerts_on else 'OFF'}", "callback_data": "adm:toggle_alerts"}],
+            [{"text": "🔄 Refresh Dashboard", "callback_data": "adm:refresh"}]
+        ]
+    }
+    if message_id:
+        await edit_message_text(chat_id, message_id, text, reply_markup=kb)
+    else:
+        await send_telegram(chat_id, text, reply_markup=kb)
+
+
 TELEGRAM_CHANNEL_URL = os.getenv("TELEGRAM_CHANNEL_URL", "").strip()
 if not TELEGRAM_CHANNEL_URL:
     if TELEGRAM_CHANNEL_ID.startswith("@"):
@@ -2664,6 +2761,9 @@ def build_control_keyboard(chat_str, is_admin):
     ])
 
     if is_admin:
+        keyboard.insert(0, [
+            {"text": "👑 Admin Command Center", "callback_data": "adm:refresh"}
+        ])
         keyboard.insert(len(keyboard) - 1, [
             {"text": "🛡 Admin Stats", "callback_data": "btn_admin_stats"},
             {"text": "🧪 Burner Panel", "callback_data": "btn_burner_menu"},
@@ -3609,6 +3709,12 @@ async def handle_command(chat_id, chat_str, text, is_admin):
         if not is_admin:
             await send_telegram(chat_id, "⛔ Admin only.")
             return
+        await render_admin_dashboard(chat_id)
+        return
+    elif False: # old admin panel
+        if not is_admin:
+            await send_telegram(chat_id, "⛔ Admin only.")
+            return
         u, s, c = get_admin_stats()
         await send_telegram(chat_id,
             f"🛡️ *Admin panel*\n\n"
@@ -3960,7 +4066,10 @@ async def handle_callback(update, tg_client):
     is_admin = is_admin_chat(chat_str)
     max_slots = get_max_slots(chat_str)
 
-    if action.startswith("aians_"):
+    if action.startswith("adm:"):
+        await handle_admin_callbacks(cq_id, chat_id, msg_id, chat_str, action)
+        return
+    elif action.startswith("aians_"):
         await handle_ai_answer_callback(cq_id, chat_id, msg_id, chat_str, action)
     elif action.startswith("slot_"):
         slot_num = action.split("_", 1)[1]
@@ -4115,6 +4224,8 @@ async def handle_text_update(update):
     chat_str = str(chat_id)
     is_admin = is_admin_chat(chat_str)
 
+    if await process_admin_text_input(chat_id, chat_str, text, msg):
+        return
     if _awaiting_promo.get(chat_str):
         _awaiting_promo[chat_str] = False
         if text.lower() == "/cancel":
@@ -4316,3 +4427,268 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         print("\n🛑 Stopped.", flush=True)
+
+
+
+async def handle_admin_callbacks(cq_id, chat_id, msg_id, chat_str, action):
+    if not is_admin_chat(chat_str):
+        await answer_callback_query(cq_id, "⛔ Admin only.", show_alert=True)
+        return
+
+    if action == "adm:refresh":
+        await answer_callback_query(cq_id, "Dashboard refreshed.")
+        await render_admin_dashboard(chat_id, msg_id)
+    elif action == "adm:broadcast":
+        _admin_input_state[chat_str] = "broadcast"
+        await answer_callback_query(cq_id, "")
+        await send_telegram(chat_id, "📢 *Broadcast Mode*\n\nSend the message (text, photo, video, or document) you want to broadcast to all users, or send /cancel to abort.")
+    elif action == "adm:user_pass":
+        _admin_input_state[chat_str] = "user_pass"
+        await answer_callback_query(cq_id, "")
+        await send_telegram(chat_id, "🎁 *Manage User Pass*\n\nPlease reply with the target user's Telegram ID or `@username`:")
+    elif action == "adm:codes":
+        inv = load_json(INVITE_CODES_FILE)
+        active_codes = {k: v for k, v in inv.items() if isinstance(v, dict) and v.get("used_count", 0) < v.get("max_uses", 1)}
+        snippet = ""
+        for code, rec in list(active_codes.items())[:15]:
+            snippet += f"• `{code}` — {rec.get('plan_type')} ({rec.get('duration_days')}d) | Used: {rec.get('used_count')}/{rec.get('max_uses')}\n"
+        if not snippet:
+            snippet = "No active promo codes found."
+
+        text = f"🎟️ *Promo & Invite Codes Manager*\n\n{snippet}"
+        kb = {
+            "inline_keyboard": [
+                [{"text": "➕ 3-Day Trial (1u)", "callback_data": "adm:gen:trial:3:1"}, {"text": "➕ 30-Day Monthly (1u)", "callback_data": "adm:gen:monthly:30:1"}],
+                [{"text": "➕ 30-Day Multi (5u)", "callback_data": "adm:gen:monthly:30:5"}, {"text": "➕ Lifetime VIP (1u)", "callback_data": "adm:gen:lifetime:0:1"}],
+                [{"text": "🗑️ Clear Exhausted", "callback_data": "adm:purge_codes"}, {"text": "« Back to Dashboard", "callback_data": "adm:refresh"}]
+            ]
+        }
+        await answer_callback_query(cq_id, "")
+        await edit_message_text(chat_id, msg_id, text, reply_markup=kb)
+    elif action.startswith("adm:gen:"):
+        parts = action.split(":")
+        ptype = parts[2]
+        dur = int(parts[3])
+        max_u = int(parts[4])
+        code_val = "CHOW-" + "".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=6))
+        inv = load_json(INVITE_CODES_FILE)
+        inv[code_val] = {
+            "code": code_val,
+            "plan_type": ptype,
+            "duration_days": dur,
+            "max_uses": max_u,
+            "used_count": 0,
+            "used_by": [],
+            "created_at": time.time()
+        }
+        save_json(INVITE_CODES_FILE, inv)
+        await answer_callback_query(cq_id, f"Generated {code_val}", show_alert=True)
+        # Refresh codes view
+        await handle_admin_callbacks(cq_id, chat_id, msg_id, chat_str, "adm:codes")
+    elif action == "adm:purge_codes":
+        inv = load_json(INVITE_CODES_FILE)
+        cleaned = {k: v for k, v in inv.items() if isinstance(v, dict) and v.get("used_count", 0) < v.get("max_uses", 1)}
+        save_json(INVITE_CODES_FILE, cleaned)
+        await answer_callback_query(cq_id, "Exhausted codes cleared.", show_alert=True)
+        await handle_admin_callbacks(cq_id, chat_id, msg_id, chat_str, "adm:codes")
+    elif action == "adm:ban_menu":
+        _admin_input_state[chat_str] = "ban_user"
+        await answer_callback_query(cq_id, "")
+        await send_telegram(chat_id, "🚫 *Ban / Unban User*\n\nPlease reply with the target user's Telegram ID or `@username` to toggle their suspend status:")
+    elif action == "adm:activity":
+        logs = load_json(ACTIVITY_LOGS_FILE)
+        snippet = ""
+        for entry in logs[:15]:
+            dt = time.strftime("%m-%d %H:%M:%S", time.localtime(entry.get("timestamp", time.time())))
+            snippet += f"• `{dt}` | `{entry.get('chat_str')}` | *{entry.get('action')}*: {entry.get('details')}\n"
+        if not snippet:
+            snippet = "No recent activity recorded."
+        text = f"🕵️ *System Activity Logs (Last 15)*\n\n{snippet}"
+        kb = {"inline_keyboard": [[{"text": "« Back to Dashboard", "callback_data": "adm:refresh"}]]}
+        await answer_callback_query(cq_id, "")
+        await edit_message_text(chat_id, msg_id, text, reply_markup=kb)
+    elif action == "adm:toggle_alerts":
+        st = load_json(STATE_FILE)
+        curr = st.get("live_alerts", True)
+        st["live_alerts"] = not curr
+        save_json(STATE_FILE, st)
+        await answer_callback_query(cq_id, f"Live alerts {'enabled' if not curr else 'disabled'}.", show_alert=True)
+        await render_admin_dashboard(chat_id, msg_id)
+    elif action.startswith("adm:grant:"):
+        parts = action.split(":")
+        mode = parts[2]
+        target_uid = parts[3]
+        users = load_json(USERS_FILE)
+        u = users.get(target_uid)
+        if not u:
+            await answer_callback_query(cq_id, "User not found.", show_alert=True)
+            return
+
+        now = time.time()
+        if mode == "7":
+            curr_exp = u.get("expires_at")
+            base = curr_exp if (curr_exp and curr_exp > now) else now
+            u["expires_at"] = base + (7 * 86400)
+            u["plan_type"] = "trial" if u.get("plan_type") == "none" else u.get("plan_type", "monthly")
+        elif mode == "30":
+            curr_exp = u.get("expires_at")
+            base = curr_exp if (curr_exp and curr_exp > now) else now
+            u["expires_at"] = base + (30 * 86400)
+            u["plan_type"] = "monthly"
+        elif mode == "life":
+            u["plan_type"] = "lifetime"
+            u["expires_at"] = None
+        elif mode == "revoke":
+            u["plan_type"] = "none"
+            u["expires_at"] = None
+
+        u["expiry_warned"] = False
+        users[target_uid] = u
+        save_json(USERS_FILE, users)
+        record_activity("GRANT_PASS", chat_str, f"Admin updated pass for {target_uid} to {u.get('plan_type')}")
+
+        try:
+            await send_telegram(target_uid, f"🎁 *Your subscription pass has been updated by admin!*\n\nNew plan: `{u['plan_type'].upper()}`")
+        except Exception:
+            pass
+
+        await answer_callback_query(cq_id, "Pass updated successfully!", show_alert=True)
+        # Re-render user card
+        await inspect_user_card(chat_id, msg_id, target_uid)
+    elif action.startswith("adm:toggle_ban:"):
+        target_uid = action.split(":")[2]
+        users = load_json(USERS_FILE)
+        u = users.get(target_uid)
+        if u:
+            u["is_blocked"] = not u.get("is_blocked", False)
+            users[target_uid] = u
+            save_json(USERS_FILE, users)
+            status_str = "Suspended 🚫" if u["is_blocked"] else "Active ✅"
+            await answer_callback_query(cq_id, f"User status: {status_str}", show_alert=True)
+            record_activity("TOGGLE_BAN", chat_str, f"User {target_uid} is_blocked={u['is_blocked']}")
+            await inspect_user_card(chat_id, msg_id, target_uid)
+
+async def inspect_user_card(chat_id, msg_id, target_uid):
+    users = load_json(USERS_FILE)
+    u = users.get(str(target_uid))
+    if not u:
+        await edit_message_text(chat_id, msg_id, f"❌ User `{target_uid}` not found in database.", reply_markup={"inline_keyboard": [[{"text": "« Dashboard", "callback_data": "adm:refresh"}]]})
+        return
+
+    tokens_db = load_json(TOKENS_FILE)
+    slots = tokens_db.get(str(target_uid), [])
+    portfolio = load_json(PORTFOLIO_FILE).get(str(target_uid), {"items": [], "total_value": 0})
+
+    pt = u.get("plan_type", "none")
+    exp = u.get("expires_at")
+    exp_str = "Lifetime / None"
+    if exp:
+        exp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(exp))
+
+    text = (
+        f"👤 *User Inspection: `{target_uid}`*\n\n"
+        f"• *Username*: @{u.get('username') or 'None'}\n"
+        f"• *Name*: {u.get('first_name') or 'Unknown'}\n"
+        f"• *Plan*: `{pt.upper()}`\n"
+        f"• *Expires*: {exp_str}\n"
+        f"• *Status*: {'Suspended 🚫' if u.get('is_blocked') else 'Active ✅'}\n"
+        f"• *Linked Slots*: `{len(slots)}`\n"
+        f"• *Claims Won*: `{len(portfolio.get('items', []))}` (₦{portfolio.get('total_value', 0):,})\n"
+    )
+    ban_btn_text = "✅ Unban User" if u.get("is_blocked") else "🚫 Suspend User"
+    kb = {
+        "inline_keyboard": [
+            [{"text": "⏳ +7 Days", "callback_data": f"adm:grant:7:{target_uid}"}, {"text": "📅 +30 Days", "callback_data": f"adm:grant:30:{target_uid}"}],
+            [{"text": "♾️ Lifetime", "callback_data": f"adm:grant:life:{target_uid}"}, {"text": "❌ Revoke", "callback_data": f"adm:grant:revoke:{target_uid}"}],
+            [{"text": ban_btn_text, "callback_data": f"adm:toggle_ban:{target_uid}"}],
+            [{"text": "« Back to Dashboard", "callback_data": "adm:refresh"}]
+        ]
+    }
+    await edit_message_text(chat_id, msg_id, text, reply_markup=kb)
+
+async def process_admin_text_input(chat_id, chat_str, text, msg):
+    state = _admin_input_state.get(chat_str)
+    if not state:
+        return False
+
+    if text.lower() == "/cancel":
+        _admin_input_state[chat_str] = None
+        await send_telegram(chat_id, "❌ Admin operation cancelled.")
+        return True
+
+    if state == "broadcast":
+        _admin_input_state[chat_str] = None
+        await send_telegram(chat_id, "📢 *Broadcast started...*\nDelivering message to all registered users.")
+        users = load_json(USERS_FILE)
+        sent = 0
+        blocked = 0
+        failed = 0
+        now_ts = time.time()
+
+        for uid_str in users:
+            if uid_str == str(ADMIN_CHAT_ID):
+                continue
+            try:
+                # Use Telegram copyMessage if original message has message_id, or send_telegram
+                # For robustness, we use copyMessage or send_telegram depending on whether msg has forward/photo/etc.
+                res = await _TG_CLIENT.post(
+                    f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/copyMessage",
+                    json={
+                        "chat_id": uid_str,
+                        "from_chat_id": chat_id,
+                        "message_id": msg["message_id"]
+                    }
+                )
+                if res.status_code == 200:
+                    sent += 1
+                else:
+                    body = res.json()
+                    err_code = body.get("error_code")
+                    if err_code in (403, 400) and ("blocked" in str(body).lower() or "deactivated" in str(body).lower() or "chat not found" in str(body).lower()):
+                        blocked += 1
+                    else:
+                        failed += 1
+                await asyncio.sleep(0.04) # ~25 msgs/sec
+            except Exception:
+                failed += 1
+
+        record_activity("BROADCAST", chat_str, f"Sent: {sent}, Blocked: {blocked}, Failed: {failed}")
+        await send_telegram(
+            chat_id,
+            f"📢 *Broadcast Complete*\n\n"
+            f"• ✅ Sent: `{sent}`\n"
+            f"• 🚫 Blocked/Inactive: `{blocked}`\n"
+            f"• ❌ Failed: `{failed}`"
+        )
+        return True
+
+    elif state in ("user_pass", "ban_user"):
+        _admin_input_state[chat_str] = None
+        query = text.strip().lstrip("@")
+        users = load_json(USERS_FILE)
+        matched_uid = None
+        for uid_str, u in users.items():
+            if uid_str == query or u.get("username", "").lower() == query.lower():
+                matched_uid = uid_str
+                break
+        if not matched_uid and query.isdigit():
+            matched_uid = query
+            get_or_create_user(query)
+
+        if not matched_uid:
+            await send_telegram(chat_id, f"❌ User `{text}` not found in database.")
+            return True
+
+        if state == "user_pass":
+            msg_id = await send_telegram(chat_id, "🔍 Inspecting user...")
+            await inspect_user_card(chat_id, msg_id, matched_uid)
+        elif state == "ban_user":
+            u = users.get(matched_uid, {})
+            u["is_blocked"] = not u.get("is_blocked", False)
+            users[matched_uid] = u
+            save_json(USERS_FILE, users)
+            status_str = "Suspended 🚫" if u["is_blocked"] else "Active ✅"
+            await send_telegram(chat_id, f"✅ User `{matched_uid}` status updated: *{status_str}*")
+        return True
+
+    return False
