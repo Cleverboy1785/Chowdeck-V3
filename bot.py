@@ -4215,230 +4215,8 @@ async def show_accounts(chat_id, msg_id, chat_str, max_slots, refreshed=False):
 # ---------------------------------------------------------------------------
 # Telegram long polling
 # ---------------------------------------------------------------------------
-async def handle_text_update(update):
-    msg = update.get("message", {})
-    chat_id = msg.get("chat", {}).get("id")
-    text = (msg.get("text") or "").strip()
-    if not chat_id or not text:
-        return
-    chat_str = str(chat_id)
-    is_admin = is_admin_chat(chat_str)
 
-    if await process_admin_text_input(chat_id, chat_str, text, msg):
-        return
-    if _awaiting_promo.get(chat_str):
-        _awaiting_promo[chat_str] = False
-        if text.lower() == "/cancel":
-            await send_telegram(chat_id, "❌ Cancelled.")
-            return
-        from_user = msg.get("from", {})
-        u = get_or_create_user(chat_id, from_user.get("username", ""), from_user.get("first_name", ""))
-        if u.get("is_blocked") and not is_admin_chat(chat_str):
-            await send_telegram(chat_id, "⛔ Your access to this bot has been suspended.")
-            return
-        code_input = robust_clean_code(text)
-        inv = load_json(INVITE_CODES_FILE)
-        code_rec = None
-        found_key = None
-        for k, v in inv.items():
-            if k.lower() == text.lower() or k.lower() == code_input.lower():
-                found_key = k
-                code_rec = v
-                break
-        if not code_rec or not isinstance(code_rec, dict):
-            await send_telegram(chat_id, "❌ *Invalid or expired promo code.*\n\nType `/start` or send another code.")
-            return
-
-        max_uses = code_rec.get("max_uses", 1)
-        used_count = code_rec.get("used_count", 0)
-        used_by = code_rec.get("used_by", [])
-        if chat_id in used_by or (str(chat_id) in [str(uid) for uid in used_by]) or used_count >= max_uses:
-            await send_telegram(chat_id, "⚠️ *You have already used this code or it has reached maximum uses.*")
-            return
-
-        plan_t = code_rec.get("plan_type", "monthly")
-        dur_days = int(code_rec.get("duration_days", 30))
-
-        users = load_json(USERS_FILE)
-        u = users.get(chat_str, u)
-        now = time.time()
-
-        if plan_t == "lifetime" or dur_days == 0:
-            u["plan_type"] = "lifetime"
-            u["expires_at"] = None
-        else:
-            current_exp = u.get("expires_at")
-            base_time = current_exp if (current_exp and current_exp > now) else now
-            u["plan_type"] = plan_t
-            u["expires_at"] = base_time + (dur_days * 86400)
-
-        u["expiry_warned"] = False
-        users[chat_str] = u
-        save_json(USERS_FILE, users)
-
-        code_rec["used_count"] = used_count + 1
-        if chat_id not in code_rec["used_by"]:
-            code_rec["used_by"].append(chat_id)
-        inv[found_key] = code_rec
-        save_json(INVITE_CODES_FILE, inv)
-
-        await send_telegram(chat_id, "🎉 *Code redeemed successfully!*\n\nSend /start to open the main menu.")
-        return
-
-    if not await evaluate_user_access(update):
-        return
-
-    if text.startswith("/"):
-        await handle_command(chat_id, chat_str, text, is_admin)
-        return
-
-    pending = list_pending(chat_str)
-    reply_to = (msg.get("reply_to_message") or {}).get("message_id")
-
-    if await maybe_handle_login_otp(chat_id, chat_str, text, reply_to, pending):
-        return
-
-    if pending:
-        if reply_to is not None and any(e.get("msg_id") == reply_to for e in pending):
-            entry = pop_pending(chat_str, reply_to=reply_to)
-            await handle_answer(chat_str, text, entry)
-            return
-        if strong_code_signal(text):
-            await process_text_isolated(chat_str, text)
-            return
-        entry = pop_pending(chat_str)
-        await handle_answer(chat_str, text, entry)
-        return
-
-    if extract_candidate_codes(text, min_len=4, paste_mode=True):
-        await process_text_isolated(chat_str, text)
-        return
-
-    await send_telegram(
-        chat_id,
-        "ℹ️ That does not look like a promo code. Send the code as text "
-        "(e.g. `CHOW5K`), or paste a screenshot to OCR it.",
-    )
-
-async def handle_photo_update(update, tg_client):
-    msg = update["message"]
-    chat_id = msg["chat"]["id"]
-    chat_str = str(chat_id)
-    if not await evaluate_user_access(update):
-        return
-    file_id = msg["photo"][-1]["file_id"]
-    base = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
-    try:
-        file_res = await tg_client.get(f"{base}/getFile", params={"file_id": file_id})
-        if file_res.status_code != 200:
-            return
-        file_path = file_res.json().get("result", {}).get("file_path")
-        if not file_path:
-            return
-        img_res = await tg_client.get(f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}")
-        if img_res.status_code != 200:
-            await send_telegram(chat_id, "❌ Could not download that image.")
-            return
-        await send_telegram(chat_id, "🔍 Screenshot received — reading text…")
-        extracted = await perform_ocr_on_image(img_res.content)
-        if extracted:
-            await process_text_isolated(chat_str, extracted)
-        else:
-            await send_telegram(chat_id, "❌ No text found in that screenshot. Please send it as text.")
-    except Exception as e:  # noqa: BLE001
-        print(f"[photo] error: {e}", flush=True)
-
-async def telegram_poller():
-    global last_update_id
-    if not TELEGRAM_BOT_TOKEN:
-        print("[tg] TELEGRAM_BOT_TOKEN missing - Telegram polling disabled.", flush=True)
-        while True:
-            await asyncio.sleep(3600)
-
-    # Drop webhook and pending updates if needed, or deleteWebhook
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as init_client:
-            await init_client.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook", params={"drop_pending_updates": "false"})
-    except Exception as e:
-        print(f"[tg] deleteWebhook warning: {e}", flush=True)
-
-    print("[tg] poller active", flush=True)
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
-    async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=10.0)) as tg_client:
-        while True:
-            try:
-                res = await tg_client.get(
-                    url, params={"offset": last_update_id + 1, "timeout": 25,
-                                 "allowed_updates": json.dumps(["message", "callback_query"])}
-                )
-                if res.status_code == 200:
-                    for update in res.json().get("result", []):
-                        last_update_id = update.get("update_id", last_update_id)
-                        try:
-                            if "callback_query" in update:
-                                await handle_callback(update, tg_client)
-                            elif "message" in update and "photo" in update["message"]:
-                                await handle_photo_update(update, tg_client)
-                            elif "message" in update:
-                                await handle_text_update(update)
-                        except Exception as e:  # noqa: BLE001
-                            print(f"[tg] update error: {e}", flush=True)
-                elif res.status_code == 409:
-                    print("[tg] 409 conflict - another poller/webhook is active.", flush=True)
-                    await asyncio.sleep(5)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:  # noqa: BLE001
-                print(f"[tg] poller error: {e}", flush=True)
-                await asyncio.sleep(2)
-            await asyncio.sleep(0.02)
-
-# ---------------------------------------------------------------------------
-# Entrypoint
-# ---------------------------------------------------------------------------
-last_update_id = 0
-WORKER_COUNT = max(1, int(os.getenv("WORKER_COUNT", "3")))
-
-async def main():
-    global loop_ref
-    loop_ref = asyncio.get_running_loop()
-    start_store_writer()
-    migrate_users_and_codes()
-    threading.Thread(target=run_http_server, daemon=True).start()
-
-    if not TELEGRAM_BOT_TOKEN:
-        print("[boot] WARNING: TELEGRAM_BOT_TOKEN is not set.", flush=True)
-    if not ADMIN_CHAT_ID:
-        print("[boot] WARNING: ADMIN_CHAT_ID is not set - no user will have admin rights.", flush=True)
-
-    if _ai_enabled():
-        spawn_bg(_ai_warm_models())
-
-    workers = [asyncio.create_task(worker()) for _ in range(WORKER_COUNT)]
-    try:
-        await telegram_poller()
-    finally:
-        for w in workers:
-            w.cancel()
-        for task in list(_bg_tasks) + list(_refresh_tasks.values()):
-            task.cancel()
-        flush_store()
-        try:
-            await _CD_CLIENT.aclose()
-            await _TG_CLIENT.aclose()
-            await _AI_CLIENT.aclose()
-            await _AI_CLIENT_LATE.aclose()
-        except Exception:
-            pass
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("\n🛑 Stopped.", flush=True)
-
-
-
+# --- Batch 4 Admin Functions Moved Up ---
 async def handle_admin_callbacks(cq_id, chat_id, msg_id, chat_str, action):
     if not is_admin_chat(chat_str):
         await answer_callback_query(cq_id, "⛔ Admin only.", show_alert=True)
@@ -4701,3 +4479,227 @@ async def process_admin_text_input(chat_id, chat_str, text, msg):
         return True
 
     return False
+async def handle_text_update(update):
+    msg = update.get("message", {})
+    chat_id = msg.get("chat", {}).get("id")
+    text = (msg.get("text") or "").strip()
+    if not chat_id or not text:
+        return
+    chat_str = str(chat_id)
+    is_admin = is_admin_chat(chat_str)
+
+    if await process_admin_text_input(chat_id, chat_str, text, msg):
+        return
+    if _awaiting_promo.get(chat_str):
+        _awaiting_promo[chat_str] = False
+        if text.lower() == "/cancel":
+            await send_telegram(chat_id, "❌ Cancelled.")
+            return
+        from_user = msg.get("from", {})
+        u = get_or_create_user(chat_id, from_user.get("username", ""), from_user.get("first_name", ""))
+        if u.get("is_blocked") and not is_admin_chat(chat_str):
+            await send_telegram(chat_id, "⛔ Your access to this bot has been suspended.")
+            return
+        code_input = robust_clean_code(text)
+        inv = load_json(INVITE_CODES_FILE)
+        code_rec = None
+        found_key = None
+        for k, v in inv.items():
+            if k.lower() == text.lower() or k.lower() == code_input.lower():
+                found_key = k
+                code_rec = v
+                break
+        if not code_rec or not isinstance(code_rec, dict):
+            await send_telegram(chat_id, "❌ *Invalid or expired promo code.*\n\nType `/start` or send another code.")
+            return
+
+        max_uses = code_rec.get("max_uses", 1)
+        used_count = code_rec.get("used_count", 0)
+        used_by = code_rec.get("used_by", [])
+        if chat_id in used_by or (str(chat_id) in [str(uid) for uid in used_by]) or used_count >= max_uses:
+            await send_telegram(chat_id, "⚠️ *You have already used this code or it has reached maximum uses.*")
+            return
+
+        plan_t = code_rec.get("plan_type", "monthly")
+        dur_days = int(code_rec.get("duration_days", 30))
+
+        users = load_json(USERS_FILE)
+        u = users.get(chat_str, u)
+        now = time.time()
+
+        if plan_t == "lifetime" or dur_days == 0:
+            u["plan_type"] = "lifetime"
+            u["expires_at"] = None
+        else:
+            current_exp = u.get("expires_at")
+            base_time = current_exp if (current_exp and current_exp > now) else now
+            u["plan_type"] = plan_t
+            u["expires_at"] = base_time + (dur_days * 86400)
+
+        u["expiry_warned"] = False
+        users[chat_str] = u
+        save_json(USERS_FILE, users)
+
+        code_rec["used_count"] = used_count + 1
+        if chat_id not in code_rec["used_by"]:
+            code_rec["used_by"].append(chat_id)
+        inv[found_key] = code_rec
+        save_json(INVITE_CODES_FILE, inv)
+
+        await send_telegram(chat_id, "🎉 *Code redeemed successfully!*\n\nSend /start to open the main menu.")
+        return
+
+    if not await evaluate_user_access(update):
+        return
+
+    if text.startswith("/"):
+        await handle_command(chat_id, chat_str, text, is_admin)
+        return
+
+    pending = list_pending(chat_str)
+    reply_to = (msg.get("reply_to_message") or {}).get("message_id")
+
+    if await maybe_handle_login_otp(chat_id, chat_str, text, reply_to, pending):
+        return
+
+    if pending:
+        if reply_to is not None and any(e.get("msg_id") == reply_to for e in pending):
+            entry = pop_pending(chat_str, reply_to=reply_to)
+            await handle_answer(chat_str, text, entry)
+            return
+        if strong_code_signal(text):
+            await process_text_isolated(chat_str, text)
+            return
+        entry = pop_pending(chat_str)
+        await handle_answer(chat_str, text, entry)
+        return
+
+    if extract_candidate_codes(text, min_len=4, paste_mode=True):
+        await process_text_isolated(chat_str, text)
+        return
+
+    await send_telegram(
+        chat_id,
+        "ℹ️ That does not look like a promo code. Send the code as text "
+        "(e.g. `CHOW5K`), or paste a screenshot to OCR it.",
+    )
+
+async def handle_photo_update(update, tg_client):
+    msg = update["message"]
+    chat_id = msg["chat"]["id"]
+    chat_str = str(chat_id)
+    if not await evaluate_user_access(update):
+        return
+    file_id = msg["photo"][-1]["file_id"]
+    base = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+    try:
+        file_res = await tg_client.get(f"{base}/getFile", params={"file_id": file_id})
+        if file_res.status_code != 200:
+            return
+        file_path = file_res.json().get("result", {}).get("file_path")
+        if not file_path:
+            return
+        img_res = await tg_client.get(f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}")
+        if img_res.status_code != 200:
+            await send_telegram(chat_id, "❌ Could not download that image.")
+            return
+        await send_telegram(chat_id, "🔍 Screenshot received — reading text…")
+        extracted = await perform_ocr_on_image(img_res.content)
+        if extracted:
+            await process_text_isolated(chat_str, extracted)
+        else:
+            await send_telegram(chat_id, "❌ No text found in that screenshot. Please send it as text.")
+    except Exception as e:  # noqa: BLE001
+        print(f"[photo] error: {e}", flush=True)
+
+async def telegram_poller():
+    global last_update_id
+    if not TELEGRAM_BOT_TOKEN:
+        print("[tg] TELEGRAM_BOT_TOKEN missing - Telegram polling disabled.", flush=True)
+        while True:
+            await asyncio.sleep(3600)
+
+    # Drop webhook and pending updates if needed, or deleteWebhook
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as init_client:
+            await init_client.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook", params={"drop_pending_updates": "false"})
+    except Exception as e:
+        print(f"[tg] deleteWebhook warning: {e}", flush=True)
+
+    print("[tg] poller active", flush=True)
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+    async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=10.0)) as tg_client:
+        while True:
+            try:
+                res = await tg_client.get(
+                    url, params={"offset": last_update_id + 1, "timeout": 25,
+                                 "allowed_updates": json.dumps(["message", "callback_query"])}
+                )
+                if res.status_code == 200:
+                    for update in res.json().get("result", []):
+                        last_update_id = update.get("update_id", last_update_id)
+                        try:
+                            if "callback_query" in update:
+                                await handle_callback(update, tg_client)
+                            elif "message" in update and "photo" in update["message"]:
+                                await handle_photo_update(update, tg_client)
+                            elif "message" in update:
+                                await handle_text_update(update)
+                        except Exception as e:  # noqa: BLE001
+                            print(f"[tg] update error: {e}", flush=True)
+                elif res.status_code == 409:
+                    print("[tg] 409 conflict - another poller/webhook is active.", flush=True)
+                    await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                print(f"[tg] poller error: {e}", flush=True)
+                await asyncio.sleep(2)
+            await asyncio.sleep(0.02)
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+last_update_id = 0
+WORKER_COUNT = max(1, int(os.getenv("WORKER_COUNT", "3")))
+
+async def main():
+    global loop_ref
+    loop_ref = asyncio.get_running_loop()
+    start_store_writer()
+    migrate_users_and_codes()
+    threading.Thread(target=run_http_server, daemon=True).start()
+
+    if not TELEGRAM_BOT_TOKEN:
+        print("[boot] WARNING: TELEGRAM_BOT_TOKEN is not set.", flush=True)
+    if not ADMIN_CHAT_ID:
+        print("[boot] WARNING: ADMIN_CHAT_ID is not set - no user will have admin rights.", flush=True)
+
+    if _ai_enabled():
+        spawn_bg(_ai_warm_models())
+
+    workers = [asyncio.create_task(worker()) for _ in range(WORKER_COUNT)]
+    try:
+        await telegram_poller()
+    finally:
+        for w in workers:
+            w.cancel()
+        for task in list(_bg_tasks) + list(_refresh_tasks.values()):
+            task.cancel()
+        flush_store()
+        try:
+            await _CD_CLIENT.aclose()
+            await _TG_CLIENT.aclose()
+            await _AI_CLIENT.aclose()
+            await _AI_CLIENT_LATE.aclose()
+        except Exception:
+            pass
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n🛑 Stopped.", flush=True)
+
+
+
