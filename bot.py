@@ -95,6 +95,20 @@ PORTFOLIO_FILE = _data_file("portfolio.json")
 LINKED_ACCOUNTS_FILE = _data_file("linked_accounts.json")
 WHITELIST_FILE = _data_file("whitelist.json")
 INVITE_CODES_FILE = _data_file("invite_codes.json")
+USERS_FILE = _data_file("users.json")
+
+TELEGRAM_CHANNEL_URL = os.getenv("TELEGRAM_CHANNEL_URL", "").strip()
+if not TELEGRAM_CHANNEL_URL:
+    if TELEGRAM_CHANNEL_ID.startswith("@"):
+        TELEGRAM_CHANNEL_URL = f"https://t.me/{TELEGRAM_CHANNEL_ID[1:]}"
+    elif TELEGRAM_CHANNEL_ID and not TELEGRAM_CHANNEL_ID.startswith("-"):
+        TELEGRAM_CHANNEL_URL = f"https://t.me/{TELEGRAM_CHANNEL_ID}"
+    else:
+        TELEGRAM_CHANNEL_URL = "https://t.me/"
+
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "").strip() or "admin"
+SUB_PLANS_TEXT = os.getenv("SUB_PLANS_TEXT", "").strip()
+_awaiting_promo = {}
 LOGIN_FLOW_FILE = _data_file("login_flows.json")
 
 CHOW_API_BASE = os.getenv("CHOW_API_BASE", "https://api.chowdeck.com").strip().rstrip("/")
@@ -343,31 +357,225 @@ def flush_store():
             _atomic_write(path, data)
 
 # ---------------------------------------------------------------------------
-# Identity / access control
+# Identity / access control & Batch 3 Hybrid Gates
 # ---------------------------------------------------------------------------
+def migrate_users_and_codes():
+    wl = load_json(WHITELIST_FILE)
+    users = load_json(USERS_FILE)
+    now = time.time()
+    for uid_str in wl:
+        if uid_str not in users:
+            users[uid_str] = {
+                "user_id": int(uid_str) if uid_str.isdigit() else uid_str,
+                "username": "",
+                "first_name": "",
+                "plan_type": "lifetime",
+                "expires_at": None,
+                "is_blocked": False,
+                "joined_at": now,
+                "last_active": now,
+                "total_claims": 0,
+                "expiry_warned": True
+            }
+    save_json(USERS_FILE, users)
+
+    inv = load_json(INVITE_CODES_FILE)
+    new_inv = {}
+    for k, v in inv.items():
+        if isinstance(v, dict):
+            new_inv[k] = v
+        else:
+            new_inv[k] = {
+                "code": k,
+                "plan_type": "monthly",
+                "duration_days": 30,
+                "max_uses": 1,
+                "used_count": 0,
+                "used_by": [],
+                "created_at": now
+            }
+    save_json(INVITE_CODES_FILE, new_inv)
+
 def is_admin_chat(chat_str):
     chat_str = str(chat_str)
     return bool(ADMIN_CHAT_ID) and chat_str == ADMIN_CHAT_ID
+
+def get_or_create_user(chat_id, username="", first_name=""):
+    chat_str = str(chat_id)
+    users = load_json(USERS_FILE)
+    now = time.time()
+    if chat_str not in users:
+        is_adm = is_admin_chat(chat_str)
+        wl = load_json(WHITELIST_FILE)
+        is_wl = is_adm or bool(wl.get(chat_str, False))
+        users[chat_str] = {
+            "user_id": int(chat_id) if str(chat_id).isdigit() else chat_id,
+            "username": username or "",
+            "first_name": first_name or "",
+            "plan_type": "lifetime" if is_wl else "none",
+            "expires_at": None,
+            "is_blocked": False,
+            "joined_at": now,
+            "last_active": now,
+            "total_claims": 0,
+            "expiry_warned": False
+        }
+    else:
+        u = users[chat_str]
+        if username:
+            u["username"] = username
+        if first_name:
+            u["first_name"] = first_name
+        u["last_active"] = now
+    save_json(USERS_FILE, users)
+    return users[chat_str]
 
 def is_user_whitelisted(chat_str):
     chat_str = str(chat_str)
     if is_admin_chat(chat_str):
         return True
-    whitelist = load_json(WHITELIST_FILE)
-    return bool(whitelist.get(chat_str, False))
+    users = load_json(USERS_FILE)
+    u = users.get(chat_str)
+    if not u:
+        wl = load_json(WHITELIST_FILE)
+        return bool(wl.get(chat_str, False))
+    if u.get("is_blocked"):
+        return False
+    pt = u.get("plan_type", "none")
+    if pt == "lifetime":
+        return True
+    exp = u.get("expires_at")
+    if exp and exp > time.time():
+        return True
+    return False
 
 def add_to_whitelist(chat_str):
     chat_str = str(chat_str)
-    whitelist = load_json(WHITELIST_FILE)
-    whitelist[chat_str] = True
-    save_json(WHITELIST_FILE, whitelist)
+    users = load_json(USERS_FILE)
+    u = users.get(chat_str, get_or_create_user(chat_str))
+    u["plan_type"] = "lifetime"
+    users[chat_str] = u
+    save_json(USERS_FILE, users)
+    wl = load_json(WHITELIST_FILE)
+    wl[chat_str] = True
+    save_json(WHITELIST_FILE, wl)
 
 def remove_from_whitelist(chat_str):
     chat_str = str(chat_str)
-    whitelist = load_json(WHITELIST_FILE)
-    if chat_str in whitelist:
-        del whitelist[chat_str]
-        save_json(WHITELIST_FILE, whitelist)
+    users = load_json(USERS_FILE)
+    if chat_str in users:
+        users[chat_str]["plan_type"] = "none"
+        save_json(USERS_FILE, users)
+    wl = load_json(WHITELIST_FILE)
+    if chat_str in wl:
+        del wl[chat_str]
+        save_json(WHITELIST_FILE, wl)
+
+async def check_channel_membership(user_id):
+    if not TELEGRAM_CHANNEL_ID or not TELEGRAM_BOT_TOKEN:
+        return True
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getChatMember"
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            res = await client.get(url, params={"chat_id": TELEGRAM_CHANNEL_ID, "user_id": user_id})
+            if res.status_code == 200:
+                data = res.json()
+                if data.get("ok"):
+                    status = data.get("result", {}).get("status", "")
+                    return status in ("member", "administrator", "creator")
+    except Exception as e:
+        print(f"[gate] channel check error: {e}", flush=True)
+    return True
+
+async def send_paywall(chat_id, user):
+    user_id = user.get("user_id")
+    status_text = "Not Subscribed / Expired"
+    pt = user.get("plan_type", "none")
+    exp = user.get("expires_at")
+    if pt == "lifetime":
+        status_text = "⚡ Lifetime Founders VIP"
+    elif exp and exp > time.time():
+        rem_days = max(1, int((exp - time.time()) / 86400))
+        status_text = f"Active ({pt.upper()}) — {rem_days} days remaining"
+
+    default_plans = (
+        "💎 *Subscription & VIP Access*\n\n"
+        "Unlock high-speed Chowdeck promo code sniping, multi-account slots, and automated cart claims.\n\n"
+        "• *Monthly Pass*: 30 Days Access\n"
+        "• *Founders Lifetime*: Unlimited Access\n\n"
+        f"Your Telegram ID: `{user_id}`\n"
+        f"Current Status: *{status_text}*"
+    )
+    text = SUB_PLANS_TEXT if SUB_PLANS_TEXT else default_plans
+    kb = {
+        "inline_keyboard": [
+            [{"text": "💬 Subscribe / Contact Admin", "url": f"https://t.me/{ADMIN_USERNAME}"}],
+            [{"text": "🎟️ Redeem Promo / Invite Code", "callback_data": "gate:redeem_code"}],
+            [{"text": "🔄 Check Subscription Status", "callback_data": "gate:check_sub"}]
+        ]
+    }
+    await send_telegram(chat_id, text, reply_markup=kb)
+
+async def send_channel_gate(chat_id):
+    text = (
+        "📢 *Mandatory Channel Join Required*\n\n"
+        "To use this bot, you must join our official Telegram channel first.\n\n"
+        "1. Tap the button below to join the channel.\n"
+        "2. Come back and tap *✅ I've Joined — Verify*."
+    )
+    kb = {
+        "inline_keyboard": [
+            [{"text": "📢 Join Official Channel", "url": TELEGRAM_CHANNEL_URL}],
+            [{"text": "✅ I've Joined — Verify", "callback_data": "gate:verify_channel"}]
+        ]
+    }
+    await send_telegram(chat_id, text, reply_markup=kb)
+
+async def evaluate_user_access(update):
+    msg = update.get("message") or update.get("callback_query", {}).get("message", {})
+    chat = msg.get("chat", {})
+    chat_id = chat.get("id")
+    if not chat_id:
+        return False
+    chat_str = str(chat_id)
+
+    if is_admin_chat(chat_str):
+        return True
+
+    from_user = update.get("message", {}).get("from", {}) or update.get("callback_query", {}).get("from", {})
+    username = from_user.get("username", "")
+    first_name = from_user.get("first_name", "")
+
+    user = get_or_create_user(chat_id, username, first_name)
+
+    if user.get("is_blocked"):
+        await send_telegram(chat_id, "⛔ Your access to this bot has been suspended. Contact support if you think this is a mistake.")
+        return False
+
+    is_joined = await check_channel_membership(chat_id)
+    if not is_joined:
+        await send_channel_gate(chat_id)
+        return False
+
+    pt = user.get("plan_type", "none")
+    exp = user.get("expires_at")
+    active = False
+    if pt == "lifetime":
+        active = True
+    elif exp and exp > time.time():
+        active = True
+        if (exp - time.time() < 86400) and not user.get("expiry_warned"):
+            users = load_json(USERS_FILE)
+            if chat_str in users:
+                users[chat_str]["expiry_warned"] = True
+                save_json(USERS_FILE, users)
+            await send_telegram(chat_id, f"⚠️ *Subscription Expiring Soon!*\n\nYour `{pt}` plan expires in less than 24 hours. Renew now to avoid interruption.")
+
+    if not active:
+        await send_paywall(chat_id, user)
+        return False
+
+    return True
 
 def get_max_slots(chat_str):
     return ADMIN_MAX_SLOTS if is_admin_chat(chat_str) else USER_MAX_SLOTS
@@ -472,6 +680,10 @@ def record_portfolio_win(chat_str, code, slot_id, amount=2000):
             item.get("amount", 2000) for item in bucket["items"]
         )
         save_json(PORTFOLIO_FILE, portfolio)
+        users = load_json(USERS_FILE)
+        if chat_str in users:
+            users[chat_str]["total_claims"] = users[chat_str].get("total_claims", 0) + 1
+            save_json(USERS_FILE, users)
 
 def add_or_update_pending(chat_str, entry):
     store = load_json(PENDING_PROMPT_FILE)
@@ -2356,13 +2568,13 @@ def get_admin_claim_targets():
                 targets.append(linked)
     return targets
 
-async def answer_callback_query(callback_query_id, text=""):
+async def answer_callback_query(callback_query_id, text="", show_alert=False):
     if not TELEGRAM_BOT_TOKEN:
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery"
     try:
         await _TG_CLIENT.post(
-            url, json={"callback_query_id": callback_query_id, "text": text}
+            url, json={"callback_query_id": callback_query_id, "text": text, "show_alert": show_alert}
         )
     except Exception as e:  # noqa: BLE001
         print(f"[tg] callback answer error: {e}", flush=True)
@@ -3409,9 +3621,17 @@ async def handle_command(chat_id, chat_str, text, is_admin):
             return
         code_val = "INVITE-" + "".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=6))
         inv = load_json(INVITE_CODES_FILE)
-        inv[code_val] = True
+        inv[code_val] = {
+            "code": code_val,
+            "plan_type": "monthly",
+            "duration_days": 30,
+            "max_uses": 1,
+            "used_count": 0,
+            "used_by": [],
+            "created_at": time.time()
+        }
         save_json(INVITE_CODES_FILE, inv)
-        await send_telegram(chat_id, f"✅ New invite code:\n`{code_val}`\n\nShare it privately.")
+        await send_telegram(chat_id, f"✅ New invite code (30-day Monthly Pass):\n`{code_val}`\n\nShare it privately.")
     elif cmd == "/listwhitelist":
         if not is_admin:
             await send_telegram(chat_id, "⛔ Admin only.")
@@ -3704,12 +3924,41 @@ async def handle_callback(update, tg_client):
     msg_id = cq["message"]["message_id"]
     action = cq.get("data", "")
     chat_str = str(chat_id)
+
+    from_user = cq.get("from", {})
+    user = get_or_create_user(chat_id, from_user.get("username", ""), from_user.get("first_name", ""))
+    if user.get("is_blocked") and not is_admin_chat(chat_str):
+        await answer_callback_query(cq_id, "⛔ Your access has been suspended.", show_alert=True)
+        return
+
+    if action == "gate:verify_channel":
+        is_joined = await check_channel_membership(chat_id)
+        if not is_joined:
+            await answer_callback_query(cq_id, "❌ You haven't joined the channel yet! Join first, then tap Verify.", show_alert=True)
+        else:
+            await answer_callback_query(cq_id, "✅ Channel membership verified!", show_alert=False)
+            passed = await evaluate_user_access(update)
+            if passed:
+                await send_telegram(chat_id, "🎉 *Access Granted!*\n\nSend /start to open your dashboard.")
+        return
+    elif action == "gate:redeem_code":
+        _awaiting_promo[str(chat_id)] = True
+        await answer_callback_query(cq_id, "", show_alert=False)
+        await send_telegram(chat_id, "🎟️ *Redeem Promo / Invite Code*\n\nPlease reply with your code now (or send /cancel to abort).")
+        return
+    elif action == "gate:check_sub":
+        await answer_callback_query(cq_id, "Checking subscription...", show_alert=False)
+        passed = await evaluate_user_access(update)
+        if passed:
+            await send_telegram(chat_id, "✅ *Active subscription confirmed!*\n\nSend /start to open the main menu.")
+        return
+
+    if not await evaluate_user_access(update):
+        await answer_callback_query(cq_id, "Access restricted.")
+        return
+
     is_admin = is_admin_chat(chat_str)
     max_slots = get_max_slots(chat_str)
-
-    if not is_user_whitelisted(chat_str):
-        await answer_callback_query(cq_id, "Access denied: invite code required.")
-        return
 
     if action.startswith("aians_"):
         await handle_ai_answer_callback(cq_id, chat_id, msg_id, chat_str, action)
@@ -3866,19 +4115,66 @@ async def handle_text_update(update):
     chat_str = str(chat_id)
     is_admin = is_admin_chat(chat_str)
 
-    if not is_user_whitelisted(chat_str):
+    if _awaiting_promo.get(chat_str):
+        _awaiting_promo[chat_str] = False
+        if text.lower() == "/cancel":
+            await send_telegram(chat_id, "❌ Cancelled.")
+            return
+        from_user = msg.get("from", {})
+        u = get_or_create_user(chat_id, from_user.get("username", ""), from_user.get("first_name", ""))
+        if u.get("is_blocked") and not is_admin_chat(chat_str):
+            await send_telegram(chat_id, "⛔ Your access to this bot has been suspended.")
+            return
+        code_input = robust_clean_code(text)
         inv = load_json(INVITE_CODES_FILE)
-        if text in inv:
-            del inv[text]
-            save_json(INVITE_CODES_FILE, inv)
-            add_to_whitelist(chat_str)
-            await send_telegram(chat_id, "🎉 *Invite accepted!*\n\nWelcome. Send /start to begin.")
+        code_rec = None
+        found_key = None
+        for k, v in inv.items():
+            if k.lower() == text.lower() or k.lower() == code_input.lower():
+                found_key = k
+                code_rec = v
+                break
+        if not code_rec or not isinstance(code_rec, dict):
+            await send_telegram(chat_id, "❌ *Invalid or expired promo code.*\n\nType `/start` or send another code.")
+            return
+
+        max_uses = code_rec.get("max_uses", 1)
+        used_count = code_rec.get("used_count", 0)
+        used_by = code_rec.get("used_by", [])
+        if chat_id in used_by or (str(chat_id) in [str(uid) for uid in used_by]) or used_count >= max_uses:
+            await send_telegram(chat_id, "⚠️ *You have already used this code or it has reached maximum uses.*")
+            return
+
+        plan_t = code_rec.get("plan_type", "monthly")
+        dur_days = int(code_rec.get("duration_days", 30))
+
+        users = load_json(USERS_FILE)
+        u = users.get(chat_str, u)
+        now = time.time()
+
+        if plan_t == "lifetime" or dur_days == 0:
+            u["plan_type"] = "lifetime"
+            u["expires_at"] = None
         else:
-            await send_telegram(
-                chat_id,
-                "🔒 *Access denied — private bot.*\n\n"
-                "Send a valid *invite code* in this chat to unlock access.",
-            )
+            current_exp = u.get("expires_at")
+            base_time = current_exp if (current_exp and current_exp > now) else now
+            u["plan_type"] = plan_t
+            u["expires_at"] = base_time + (dur_days * 86400)
+
+        u["expiry_warned"] = False
+        users[chat_str] = u
+        save_json(USERS_FILE, users)
+
+        code_rec["used_count"] = used_count + 1
+        if chat_id not in code_rec["used_by"]:
+            code_rec["used_by"].append(chat_id)
+        inv[found_key] = code_rec
+        save_json(INVITE_CODES_FILE, inv)
+
+        await send_telegram(chat_id, "🎉 *Code redeemed successfully!*\n\nSend /start to open the main menu.")
+        return
+
+    if not await evaluate_user_access(update):
         return
 
     if text.startswith("/"):
@@ -3917,8 +4213,7 @@ async def handle_photo_update(update, tg_client):
     msg = update["message"]
     chat_id = msg["chat"]["id"]
     chat_str = str(chat_id)
-    if not is_user_whitelisted(chat_str):
-        await send_telegram(chat_id, "🔒 Access denied — private bot.")
+    if not await evaluate_user_access(update):
         return
     file_id = msg["photo"][-1]["file_id"]
     base = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
@@ -3988,6 +4283,7 @@ async def main():
     global loop_ref
     loop_ref = asyncio.get_running_loop()
     start_store_writer()
+    migrate_users_and_codes()
     threading.Thread(target=run_http_server, daemon=True).start()
 
     if not TELEGRAM_BOT_TOKEN:
