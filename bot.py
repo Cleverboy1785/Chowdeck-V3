@@ -4354,6 +4354,15 @@ async def telegram_poller():
         print("[tg] TELEGRAM_BOT_TOKEN missing - Telegram polling disabled.", flush=True)
         while True:
             await asyncio.sleep(3600)
+
+    # Drop webhook and pending updates if needed, or deleteWebhook
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as init_client:
+            await init_client.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook", params={"drop_pending_updates": "false"})
+    except Exception as e:
+        print(f"[tg] deleteWebhook warning: {e}", flush=True)
+
+    print("[tg] poller active", flush=True)
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
     async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=10.0)) as tg_client:
         while True:
