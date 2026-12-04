@@ -198,14 +198,50 @@ _dirty = set()
 _dirty_event = threading.Event()
 _writer_started = False
 
+def _get_sanitized_dsn(url):
+    if not url:
+        return ""
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[11:]
+    try:
+        from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
+        parsed = urlparse(url)
+        qsl = parse_qsl(parsed.query, keep_blank_values=True)
+        filtered = [(k, v) for k, v in qsl if k.lower() != "channel_binding"]
+        new_query = urlencode(filtered)
+        parsed = parsed._replace(query=new_query)
+        return urlunparse(parsed)
+    except Exception:
+        return url
+
+_db_initialized = False
+
 def _pg_conn():
+    global _db_initialized
     if not DATABASE_URL:
         return None
-    try:
-        return psycopg2.connect(DATABASE_URL)
-    except Exception as e:
-        print(f"[db] connection error: {e}", flush=True)
-        return None
+    dsn = _get_sanitized_dsn(DATABASE_URL)
+    backoffs = [0.0, 0.3, 0.8, 1.5]
+    for idx, delay in enumerate(backoffs):
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            conn = psycopg2.connect(dsn)
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1;")
+                if not _db_initialized:
+                    cur.execute(
+                        "CREATE TABLE IF NOT EXISTS bot_storage (key TEXT PRIMARY KEY, data JSONB);"
+                    )
+                    conn.commit()
+                    _db_initialized = True
+                    safe_dsn_display = dsn.split("@")[-1] if "@" in dsn else "configured host"
+                    print(f"[db] connected to PostgreSQL ({safe_dsn_display})", flush=True)
+            return conn
+        except Exception as e:
+            if idx == len(backoffs) - 1:
+                print(f"[db] connection error after retries: {e}", flush=True)
+    return None
 
 def _atomic_write(path, data):
     if DATABASE_URL:
@@ -604,9 +640,29 @@ _UA = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 )
 
+_last_proxy_alert_time = 0.0
+
+async def _notify_proxy_error(err_msg):
+    global _last_proxy_alert_time
+    if not ADMIN_CHAT_ID:
+        return
+    now = time.time()
+    if now - _last_proxy_alert_time < 1800:
+        return
+    _last_proxy_alert_time = now
+    try:
+        await send_telegram(
+            ADMIN_CHAT_ID,
+            f"⚠️ *Proxy Error Alert*\n\nChowdeck HTTP client hit proxy error:\n`{str(err_msg)[:300]}`\n\nPlease check or renew `PROXY_URL`."
+        )
+    except Exception:
+        pass
+
+_cd_proxy = PROXY_URL if PROXY_URL else None
+
 _CD_CLIENT = httpx.AsyncClient(
     timeout=CLAIM_TIMEOUT,
-    proxy=PROXY_URL,
+    proxy=_cd_proxy,
     follow_redirects=True,
     limits=httpx.Limits(
         max_keepalive_connections=REQUEST_CONCURRENCY,
@@ -617,12 +673,12 @@ _CD_CLIENT = httpx.AsyncClient(
 
 _AUTH_CLIENT = cffi_requests.AsyncSession(
     impersonate="chrome124",
-    timeout=AUTH_TIMEOUT
+    timeout=AUTH_TIMEOUT,
+    proxy=_cd_proxy
 )
 
 _TG_CLIENT = httpx.AsyncClient(
     timeout=httpx.Timeout(6.0, connect=4.0),
-    proxy=PROXY_URL,
     limits=httpx.Limits(max_keepalive_connections=64, max_connections=128),
 )
 
@@ -2482,16 +2538,24 @@ def _retry_after_seconds(res, default=1.0):
 async def _raw_post(client, url, payload, headers, cookies):
     await _acquire_claim(_CLAIM_SCOPE.get())
     async with _REQUEST_SEM:
-        res = await client.post(url, json=payload, headers=headers, cookies=cookies or None)
-        if LOG_RAW_CLAIM:
-            try:
-                print(
-                    f"[claim-raw] {res.status_code} {url} -> {res.text[:500]}",
-                    flush=True,
-                )
-            except Exception:  # noqa: BLE001
-                pass
-        return res, _safe_json(res)
+        try:
+            res = await client.post(url, json=payload, headers=headers, cookies=cookies or None)
+            if res.status_code == 407:
+                spawn_bg(_notify_proxy_error(f"HTTP 407 Proxy Authentication Required at {url}"))
+            if LOG_RAW_CLAIM:
+                try:
+                    print(
+                        f"[claim-raw] {res.status_code} {url} -> {res.text[:500]}",
+                        flush=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            return res, _safe_json(res)
+        except Exception as e:
+            err_str = str(e)
+            if "proxy" in err_str.lower() or "connect" in err_str.lower() or "407" in err_str:
+                spawn_bg(_notify_proxy_error(err_str))
+            raise
 
 async def _hedged_post(client, url, payload, headers, cookies, n):
     n = max(1, int(n))
@@ -3885,7 +3949,7 @@ async def telegram_poller():
         while True:
             await asyncio.sleep(3600)
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
-    async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=10.0), proxy=PROXY_URL) as tg_client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=10.0)) as tg_client:
         while True:
             try:
                 res = await tg_client.get(
