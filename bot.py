@@ -1,3 +1,57 @@
+
+_CHOW_MOBILE_HEADERS = {
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "User-Agent": "okhttp/4.12.0",
+    "x-chowdeck-api-version": "1",
+}
+
+
+
+import hashlib
+
+def _failure_reason(body):
+    if not isinstance(body, dict):
+        return ""
+    return str(body.get("reason") or body.get("error") or "")
+
+def country_label(cc):
+    return str(cc or "NG").upper()
+
+def phone_label(cc, phone):
+    return f"+{cc}{phone}"
+
+def mask_phone(phone):
+    p = str(phone or "")
+    if len(p) > 4:
+        return p[:3] + "****" + p[-3:]
+    return "****"
+
+def human_seconds(secs):
+    try:
+        s = int(secs)
+        h = s // 3600
+        m = (s % 3600) // 60
+        return f"{h}h {m}m" if h > 0 else f"{m}m"
+    except Exception:
+        return "soon"
+
+def token_seconds_left(token):
+    return None
+
+def set_slot_active_state(chat_str, slot, active):
+    pass
+
+def set_slot_phone(chat_str, slot, phone):
+    pass
+
+def store_slot_token(chat_str, slot, token, origin="otp", phone=None, country_code=None, cookies=None):
+    pass
+
+def render_subscription_gate(chat_id, msg_id=None, chat_str=None):
+    pass
+
+
 #!/usr/bin/env python3
 """
 Chowdeck Multi-Account Promo Sniper - Telegram bot + HTTP bridge receiver.
@@ -4753,13 +4807,19 @@ async def main():
         spawn_bg(_ai_warm_models())
 
     if TELEGRAM_BOT_TOKEN:
-        async def _del_commands():
+        async def _set_single_cmd():
             try:
+                cmds = [
+                    {"command": "start", "description": "Open main dashboard"}
+                ]
                 async with httpx.AsyncClient(timeout=10.0) as client:
-                    await client.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteMyCommands")
+                    await client.post(
+                        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setMyCommands",
+                        json={"commands": cmds}
+                    )
             except Exception as e:
-                print(f"[boot] deleteMyCommands error: {e}", flush=True)
-        spawn_bg(_del_commands())
+                print(f"[boot] setMyCommands error: {e}", flush=True)
+        spawn_bg(_set_single_cmd())
 
     workers = [asyncio.create_task(worker()) for _ in range(WORKER_COUNT)]
     try:
