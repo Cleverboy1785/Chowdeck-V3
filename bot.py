@@ -1370,10 +1370,16 @@ async def chow_request_otp(phone, country_code):
         return True, msg or "Verification code sent.", ""
     return False, msg or f"Request rejected (HTTP {res.status_code}).", reason
 
-async def chow_validate_otp(phone, otp, country_code=None):
-    payload = {"otp": str(otp).strip(), "phone": phone, "role": CHOW_AUTH_ROLE}
-    if country_code:
-        payload["country_code"] = str(country_code).upper()
+async def chow_validate_otp(phone, otp, country_code=None, auth_payload=None):
+    if auth_payload and isinstance(auth_payload, dict):
+        payload = dict(auth_payload)
+        payload["otp"] = str(otp).strip()
+        if "role" not in payload:
+            payload["role"] = CHOW_AUTH_ROLE
+    else:
+        payload = {"otp": str(otp).strip(), "phone": phone, "role": CHOW_AUTH_ROLE}
+        if country_code:
+            payload["country_code"] = str(country_code).upper()
     res, body = await _auth_post("/auth/login/validate-otp", payload)
     if res is None:
         return False, "Could not reach Chowdeck. Please try again.", {}
@@ -1758,7 +1764,7 @@ async def complete_otp_login(chat_id, chat_str, code, flow):
     phone = flow.get("phone")
     slot = str(flow.get("slot") or get_active_slot(chat_str))
     ok, message, data = await chow_validate_otp(
-        phone, code, flow.get("country_code")
+        phone, code, flow.get("country_code"), flow.get("auth_payload")
     )
     if not ok:
         flow["attempts"] = int(flow.get("attempts") or 0) + 1
@@ -4128,7 +4134,7 @@ async def handle_callback(update, tg_client):
         if not flow:
             await answer_callback_query(cq_id, "No active login session.", show_alert=True)
             return
-        ok, msg_res, _ = await chow_request_otp(flow.get("phone"), flow.get("country_code", "NG"))
+        ok, msg_res = await chow_resend_otp(flow.get("phone"), flow.get("country_code", "NG"), flow.get("otp_type", "sign_in"), flow.get("auth_payload"))
         await answer_callback_query(cq_id, msg_res, show_alert=True)
         return
     elif action == "otp:cancel":
