@@ -1382,34 +1382,33 @@ async def chow_validate_phone(phone, country_code):
 
 async def chow_request_otp(phone, country_code):
     p_str = str(phone or "").strip()
-    # Clean digits
     digits = "".join(c for c in p_str if c.isdigit())
-    if digits.startswith("234") and len(digits) > 10:
-        digits = digits[3:]
-    if digits.startswith("0"):
-        digits = digits[1:]
+    cc = str(country_code or "").upper()
+    if cc == "NG":
+        if digits.startswith("234") and len(digits) > 10:
+            digits = digits[3:]
+        if digits.startswith("0"):
+            digits = digits[1:]
+    elif cc == "US":
+        if digits.startswith("1") and len(digits) == 11:
+            digits = digits[1:]
     
-    national_10 = digits[-10:] if len(digits) >= 10 else digits
-    national_0 = "0" + national_10
-    e164 = f"+234{national_10}" if str(country_code).upper() == "NG" else f"+{country_code}{national_10}"
-    digits_234 = f"234{national_10}"
-
+    national = digits[-10:] if len(digits) >= 10 else digits
+    national_0 = ("0" + national) if cc == "NG" else national
+    e164 = f"+{cc}{national}" if cc else f"+234{national}"
+    
     candidates = [
-        {"country_code": str(country_code).upper(), "phone": national_0, "role": CHOW_AUTH_ROLE},
-        {"country_code": str(country_code).upper(), "phone": national_10, "role": CHOW_AUTH_ROLE},
-        {"country_code": "+234", "phone": national_10, "role": CHOW_AUTH_ROLE},
-        {"country_code": "+234", "phone": national_0, "role": CHOW_AUTH_ROLE},
-        {"country_code": "234", "phone": national_10, "role": CHOW_AUTH_ROLE},
-        {"country_code": str(country_code).upper(), "phone": e164, "role": CHOW_AUTH_ROLE},
+        {"country_code": cc, "phone": national_0 if cc == "NG" else national, "role": CHOW_AUTH_ROLE},
+        {"country_code": cc, "phone": national, "role": CHOW_AUTH_ROLE},
+        {"country_code": cc, "phone": e164, "role": CHOW_AUTH_ROLE},
         {"phone": e164, "role": CHOW_AUTH_ROLE},
-        {"country_code": str(country_code).upper(), "phone": national_0},
-        {"country_code": str(country_code).upper(), "phone": national_10},
+        {"country_code": cc, "phone": national_0 if cc == "NG" else national},
+        {"country_code": cc, "phone": national},
     ]
 
     last_res = None
     last_body = {}
     for idx, payload in enumerate(candidates):
-        # Mask phone in log for safety
         safe_p = str(payload.get("phone", ""))
         if len(safe_p) > 4:
             safe_p_masked = safe_p[:3] + "****" + safe_p[-3:]
@@ -1429,7 +1428,7 @@ async def chow_request_otp(phone, country_code):
         
         if res is not None and res.status_code in (200, 201):
             msg = str((body or {}).get("message") or "")
-            return True, msg or "Verification code sent.", "", payload
+            return True, msg or "Verification code sent.", payload
             
         reason = _failure_reason(body)
         msg_low = str((body or {}).get("message") or "").lower()
@@ -1438,10 +1437,10 @@ async def chow_request_otp(phone, country_code):
         break
 
     if last_res is None:
-        return False, "Could not reach Chowdeck. Please try again.", "network", {}
+        return False, "Could not reach Chowdeck. Please try again.", {}
     msg = str((last_body or {}).get("message") or "")
     reason = _failure_reason(last_body)
-    return False, msg or f"Request rejected (HTTP {last_res.status_code}).", reason, {}
+    return False, msg or f"Request rejected (HTTP {last_res.status_code}).", {}
 
 async def chow_validate_otp(phone, otp, country_code=None, auth_payload=None):
     if auth_payload and isinstance(auth_payload, dict):
@@ -1796,11 +1795,11 @@ async def start_otp_login(chat_id, chat_str, arg):
         f"📲 Requesting a Chowdeck verification code for "
         f"`{phone_label(cc_try[0], phone)}` ({country_label(cc_try[0])})…",
     )
-    ok, message, reason = await chow_request_otp(phone, cc_try[0])
+    ok, message, auth_payload = await chow_request_otp(phone, cc_try[0])
     if not ok and len(cc_try) > 1:
-        low = f"{message} {reason}".lower()
-        if any(w in low for w in ("invalid", "exist", "not found", "recognis", "recogniz")):
-            ok, message, reason = await chow_request_otp(phone, cc_try[1])
+        low = f"{message}".lower()
+        if any(w in low for w in ("invalid", "exist", "not found", "recognis", "recogniz", "400")):
+            ok, message, auth_payload = await chow_request_otp(phone, cc_try[1])
             if ok:
                 cc_try = [cc_try[1]]
     if not ok:
@@ -1814,6 +1813,7 @@ async def start_otp_login(chat_id, chat_str, arg):
     set_login_flow(chat_str, {
         "phone": phone,
         "country_code": country_code,
+        "auth_payload": auth_payload,
         "slot": str(slot),
         "ts": time.time(),
         "otp_type": "sign_in",
