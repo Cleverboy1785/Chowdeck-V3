@@ -228,6 +228,7 @@ async def initialize_paystack_transaction(user_id, plan_type):
         payload["callback_url"] = f"{PUBLIC_BASE_URL}/paystack/callback"
 
     try:
+        print(f"[paystack] init plan={plan_type} amount={price} ngn ref={ref}", flush=True)
         async with httpx.AsyncClient(timeout=20.0) as client:
             res = await client.post(
                 "https://api.paystack.co/transaction/initialize",
@@ -235,6 +236,7 @@ async def initialize_paystack_transaction(user_id, plan_type):
                 headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}", "Content-Type": "application/json"}
             )
             data = res.json()
+            print(f"[paystack] init plan={plan_type} -> status={res.status_code} data_status={data.get('status')}", flush=True)
             if res.status_code in (200, 201) and data.get("status"):
                 auth_url = data.get("data", {}).get("authorization_url")
                 txns = load_json(PAYSTACK_TXNS_FILE)
@@ -3744,16 +3746,19 @@ class WebhookHandler(BaseHTTPRequestHandler):
             if PAYSTACK_SECRET_KEY:
                 computed = hmac.new(PAYSTACK_SECRET_KEY.encode("utf-8"), body_bytes, hashlib.sha512).hexdigest()
                 if not hmac.compare_digest(computed, sig):
+                    print(f"[paystack] webhook invalid signature", flush=True)
                     self._send_json(401, {"status": "invalid_signature"})
                     return
             try:
                 ev = json.loads(body_bytes.decode("utf-8"))
-                if ev.get("event") == "charge.success":
-                    data = ev.get("data", {})
-                    ref = data.get("reference")
-                    meta = data.get("metadata", {})
-                    uid = meta.get("user_id")
-                    ptype = meta.get("plan_type")
+                event_type = ev.get("event")
+                data = ev.get("data", {})
+                ref = data.get("reference")
+                meta = data.get("metadata", {})
+                uid = meta.get("user_id")
+                ptype = meta.get("plan_type")
+                print(f"[paystack] webhook event={event_type} ref={ref} status={data.get('status')}", flush=True)
+                if event_type == "charge.success":
                     if ref and uid and ptype:
                         fulfill_paystack_txn(ref, str(uid), ptype)
             except Exception as e:
@@ -4306,7 +4311,7 @@ async def handle_callback(update, tg_client):
             await send_telegram(chat_id, "✅ *Active subscription confirmed!*\n\nSend /start to open the main menu.")
         return
 
-    if not await evaluate_user_access(update):
+    if not action.startswith("sub:") and not await evaluate_user_access(update):
         await answer_callback_query(cq_id, "Access restricted.")
         return
 
