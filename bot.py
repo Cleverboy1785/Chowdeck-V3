@@ -1365,17 +1365,67 @@ async def chow_validate_phone(phone, country_code):
 
 
 async def chow_request_otp(phone, country_code):
-    res, body = await _auth_post(
-        "/auth/login",
-        {"country_code": country_code, "phone": phone, "role": CHOW_AUTH_ROLE},
-    )
-    if res is None:
-        return False, "Could not reach Chowdeck. Please try again.", "network"
-    msg = str((body or {}).get("message") or "")
-    reason = _failure_reason(body)
-    if res.status_code in (200, 201):
-        return True, msg or "Verification code sent.", ""
-    return False, msg or f"Request rejected (HTTP {res.status_code}).", reason
+    p_str = str(phone or "").strip()
+    # Clean digits
+    digits = "".join(c for c in p_str if c.isdigit())
+    if digits.startswith("234") and len(digits) > 10:
+        digits = digits[3:]
+    if digits.startswith("0"):
+        digits = digits[1:]
+    
+    national_10 = digits[-10:] if len(digits) >= 10 else digits
+    national_0 = "0" + national_10
+    e164 = f"+234{national_10}" if str(country_code).upper() == "NG" else f"+{country_code}{national_10}"
+    digits_234 = f"234{national_10}"
+
+    candidates = [
+        {"country_code": str(country_code).upper(), "phone": national_0, "role": CHOW_AUTH_ROLE},
+        {"country_code": str(country_code).upper(), "phone": national_10, "role": CHOW_AUTH_ROLE},
+        {"country_code": "+234", "phone": national_10, "role": CHOW_AUTH_ROLE},
+        {"country_code": "+234", "phone": national_0, "role": CHOW_AUTH_ROLE},
+        {"country_code": "234", "phone": national_10, "role": CHOW_AUTH_ROLE},
+        {"country_code": str(country_code).upper(), "phone": e164, "role": CHOW_AUTH_ROLE},
+        {"phone": e164, "role": CHOW_AUTH_ROLE},
+        {"country_code": str(country_code).upper(), "phone": national_0},
+        {"country_code": str(country_code).upper(), "phone": national_10},
+    ]
+
+    last_res = None
+    last_body = {}
+    for idx, payload in enumerate(candidates):
+        # Mask phone in log for safety
+        safe_p = str(payload.get("phone", ""))
+        if len(safe_p) > 4:
+            safe_p_masked = safe_p[:3] + "****" + safe_p[-3:]
+        else:
+            safe_p_masked = "****"
+        safe_payload = dict(payload)
+        safe_payload["phone"] = safe_p_masked
+        
+        print(f"[auth] POST /auth/login fmt={idx} payload={json.dumps(safe_payload)}", flush=True)
+        res, body = await _auth_post("/auth/login", payload)
+        last_res = res
+        last_body = body
+        
+        status = res.status_code if res is not None else "None"
+        body_snippet = str(body)[:300] if body else "{}"
+        print(f"[auth] POST /auth/login fmt={idx} -> status={status} body={body_snippet}", flush=True)
+        
+        if res is not None and res.status_code in (200, 201):
+            msg = str((body or {}).get("message") or "")
+            return True, msg or "Verification code sent.", "", payload
+            
+        reason = _failure_reason(body)
+        msg_low = str((body or {}).get("message") or "").lower()
+        if "not linked" in msg_low or "user_not_found" in reason or (res is not None and res.status_code == 400):
+            continue
+        break
+
+    if last_res is None:
+        return False, "Could not reach Chowdeck. Please try again.", "network", {}
+    msg = str((last_body or {}).get("message") or "")
+    reason = _failure_reason(last_body)
+    return False, msg or f"Request rejected (HTTP {last_res.status_code}).", reason, {}
 
 async def chow_validate_otp(phone, otp, country_code=None, auth_payload=None):
     if auth_payload and isinstance(auth_payload, dict):
