@@ -19,7 +19,14 @@ def country_label(cc):
     return str(cc or "NG").upper()
 
 def phone_label(cc, phone):
-    return f"+{cc}{phone}"
+    p_clean = str(phone or "").strip()
+    if p_clean.startswith("+"):
+        return p_clean
+    if p_clean.startswith("234") and len(p_clean) > 10:
+        return f"+{p_clean}"
+    if p_clean.startswith("0"):
+        p_clean = p_clean[1:]
+    return f"+234{p_clean}"
 
 def mask_phone(phone):
     p = str(phone or "")
