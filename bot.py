@@ -1292,6 +1292,17 @@ async def _auth_post(path, payload, token=None):
     
     return None, {"message": "Could not reach Chowdeck after retries."}
 
+
+async def chow_validate_phone(phone, country_code):
+    res, body = await _auth_post(
+        "/auth/phone/validate", {"phone": phone, "country_code": country_code}
+    )
+    if res is None or res.status_code != 200:
+        return None
+    data = body.get("data") if isinstance(body, dict) else {}
+    return data
+
+
 async def chow_request_otp(phone, country_code):
     res, body = await _auth_post(
         "/auth/login",
