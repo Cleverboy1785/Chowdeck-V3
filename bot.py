@@ -95,6 +95,116 @@ PORTFOLIO_FILE = _data_file("portfolio.json")
 LINKED_ACCOUNTS_FILE = _data_file("linked_accounts.json")
 WHITELIST_FILE = _data_file("whitelist.json")
 INVITE_CODES_FILE = _data_file("invite_codes.json")
+
+PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY", "").strip()
+PAYSTACK_MONTHLY_PRICE_NGN = int(os.getenv("PAYSTACK_MONTHLY_PRICE_NGN", "5000").strip() or "5000")
+PAYSTACK_LIFETIME_PRICE_NGN = int(os.getenv("PAYSTACK_LIFETIME_PRICE_NGN", "25000").strip() or "25000")
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+PAYSTACK_TXNS_FILE = _data_file("paystack_txns.json")
+
+async def initialize_paystack_transaction(user_id, plan_type):
+    if not PAYSTACK_SECRET_KEY:
+        return None, "PAYSTACK_SECRET_KEY is not configured on this server."
+    price = PAYSTACK_MONTHLY_PRICE_NGN if plan_type == "monthly" else PAYSTACK_LIFETIME_PRICE_NGN
+    ref = f"CHOW_{user_id}_{int(time.time())}"
+    payload = {
+        "email": f"tg_{user_id}@chowdeckbot.app",
+        "amount": price * 100,
+        "reference": ref,
+        "metadata": {"user_id": int(user_id), "plan_type": plan_type}
+    }
+    if PUBLIC_BASE_URL:
+        payload["callback_url"] = f"{PUBLIC_BASE_URL}/paystack/callback"
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            res = await client.post(
+                "https://api.paystack.co/transaction/initialize",
+                json=payload,
+                headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}", "Content-Type": "application/json"}
+            )
+            data = res.json()
+            if res.status_code in (200, 201) and data.get("status"):
+                auth_url = data.get("data", {}).get("authorization_url")
+                txns = load_json(PAYSTACK_TXNS_FILE)
+                if not isinstance(txns, dict):
+                    txns = {}
+                txns[ref] = {
+                    "reference": ref,
+                    "user_id": str(user_id),
+                    "plan_type": plan_type,
+                    "amount_ngn": price,
+                    "status": "pending",
+                    "created_at": time.time()
+                }
+                save_json(PAYSTACK_TXNS_FILE, txns)
+                return auth_url, ref
+            return None, data.get("message") or "Failed to initialize Paystack transaction."
+    except Exception as e:
+        return None, str(e)
+
+async def verify_paystack_transaction(ref, user_id=None):
+    if not PAYSTACK_SECRET_KEY:
+        return False, "PAYSTACK_SECRET_KEY not configured."
+    txns = load_json(PAYSTACK_TXNS_FILE)
+    txn = txns.get(ref)
+    if not txn:
+        return False, "Transaction reference not found."
+    if txn.get("status") == "success":
+        return True, "Transaction already fulfilled."
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            res = await client.get(
+                f"https://api.paystack.co/transaction/verify/{ref}",
+                headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"}
+            )
+            data = res.json()
+            if res.status_code == 200 and data.get("status"):
+                d = data.get("data", {})
+                if d.get("status") == "success":
+                    uid = str(txn.get("user_id"))
+                    ptype = txn.get("plan_type")
+                    fulfill_paystack_txn(ref, uid, ptype)
+                    return True, "Payment verified successfully!"
+            return False, "Payment not confirmed yet. Complete checkout first, then tap Verify again."
+    except Exception as e:
+        return False, str(e)
+
+def fulfill_paystack_txn(ref, uid, ptype):
+    txns = load_json(PAYSTACK_TXNS_FILE)
+    if ref in txns:
+        txns[ref]["status"] = "success"
+        txns[ref]["fulfilled_at"] = time.time()
+        save_json(PAYSTACK_TXNS_FILE, txns)
+
+    users = load_json(USERS_FILE)
+    u = users.get(str(uid), {"plan_type": "none", "expires_at": None, "is_blocked": False})
+    now = time.time()
+    if ptype == "lifetime":
+        u["plan_type"] = "lifetime"
+        u["expires_at"] = None
+    elif ptype == "monthly":
+        curr_exp = u.get("expires_at")
+        base = curr_exp if (curr_exp and curr_exp > now) else now
+        u["expires_at"] = base + (30 * 86400)
+        u["plan_type"] = "monthly"
+    u["expiry_warned"] = False
+    users[str(uid)] = u
+    save_json(USERS_FILE, users)
+    record_activity("PAYSTACK_SUCCESS", uid, f"Plan upgraded to {ptype} via Paystack ({ref})")
+
+    st = load_json(STATE_FILE)
+    if ADMIN_CHAT_ID and st.get("live_alerts", True):
+        spawn_bg(send_telegram(ADMIN_CHAT_ID, f"💰 *Paystack Payment Success*\n\n• User: `{uid}`\n• Plan: `{ptype.upper()}`\n• Ref: `{ref}`"))
+
+    spawn_bg(send_telegram(
+        uid,
+        f"🎉 *Payment Successful!*\n\nYour subscription has been upgraded to `{ptype.upper()}`.\nEnjoy full VIP access and sniper routines!",
+        reply_markup={"inline_keyboard": [[{"text": "🚀 Open Main Menu", "callback_data": "btn_status"}]]}
+    ))
+
+
 USERS_FILE = _data_file("users.json")
 
 
@@ -606,6 +716,8 @@ async def send_paywall(chat_id, user):
     text = SUB_PLANS_TEXT if SUB_PLANS_TEXT else default_plans
     kb = {
         "inline_keyboard": [
+            [{"text": f"💳 Pay Monthly (₦{PAYSTACK_MONTHLY_PRICE_NGN:,})", "callback_data": "sub:pay:monthly"}],
+            [{"text": f"👑 Pay Lifetime VIP (₦{PAYSTACK_LIFETIME_PRICE_NGN:,})", "callback_data": "sub:pay:lifetime"}],
             [{"text": "💬 Subscribe / Contact Admin", "url": f"https://t.me/{ADMIN_USERNAME}"}],
             [{"text": "🎟️ Redeem Promo / Invite Code", "callback_data": "gate:redeem_code"}],
             [{"text": "🔄 Check Subscription Status", "callback_data": "gate:check_sub"}]
@@ -2747,7 +2859,10 @@ def build_control_keyboard(chat_str, is_admin):
 
     keyboard.extend([
         [
+            {"text": "💎 Subscription", "callback_data": "sub:status"},
             {"text": "👥 My Accounts", "callback_data": "btn_my_accounts"},
+        ],
+        [
             {"text": "💰 Portfolio", "callback_data": "btn_portfolio"},
         ],
         [
@@ -3544,6 +3659,14 @@ class WebhookHandler(BaseHTTPRequestHandler):
         if path in ("/", "/health"):
             self._send_json(200, {"status": "online"})
             return
+        if path == "/paystack/callback":
+            html = "<html><body style='font-family:sans-serif; text-align:center; padding-top:50px;'><h2>Payment received! Return to Telegram.</h2><p>You can close this window now.</p></body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
         if path == "/status":
             if not self._authorized():
                 self._send_json(401, {"status": "unauthorized"})
@@ -3554,6 +3677,30 @@ class WebhookHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        if path == "/paystack/webhook":
+            sig = self.headers.get("x-paystack-signature", "")
+            length = int(self.headers.get("Content-Length", 0))
+            body_bytes = self.rfile.read(length) if length > 0 else b""
+            if PAYSTACK_SECRET_KEY:
+                computed = hmac.new(PAYSTACK_SECRET_KEY.encode("utf-8"), body_bytes, hashlib.sha512).hexdigest()
+                if not hmac.compare_digest(computed, sig):
+                    self._send_json(401, {"status": "invalid_signature"})
+                    return
+            try:
+                ev = json.loads(body_bytes.decode("utf-8"))
+                if ev.get("event") == "charge.success":
+                    data = ev.get("data", {})
+                    ref = data.get("reference")
+                    meta = data.get("metadata", {})
+                    uid = meta.get("user_id")
+                    ptype = meta.get("plan_type")
+                    if ref and uid and ptype:
+                        fulfill_paystack_txn(ref, str(uid), ptype)
+            except Exception as e:
+                print(f"[paystack] webhook error: {e}", flush=True)
+            self._send_json(200, {"status": "received"})
+            return
+
         if path not in ("/", "/tweet", "/webhook"):
             self._send_json(404, {"status": "not_found"})
             return
@@ -3705,6 +3852,30 @@ async def handle_command(chat_id, chat_str, text, is_admin):
                             reply_markup=build_control_keyboard(chat_str, is_admin))
     elif cmd == "/guide":
         await send_telegram(chat_id, GUIDE_TEXT)
+    elif cmd == "/subscribe":
+        users = load_json(USERS_FILE)
+        u = users.get(str(chat_str), {})
+        pt = u.get("plan_type", "none")
+        exp = u.get("expires_at")
+        exp_str = "Lifetime / None"
+        if exp:
+            exp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(exp))
+        text = (
+            "💎 *Subscription Status*\n\n"
+            f"• *Current Plan*: `{pt.upper()}`\n"
+            f"• *Expires*: `{exp_str}`\n"
+            f"• *Monthly Price*: ₦{PAYSTACK_MONTHLY_PRICE_NGN:,}\n"
+            f"• *Lifetime VIP Price*: ₦{PAYSTACK_LIFETIME_PRICE_NGN:,}"
+        )
+        kb = {
+            "inline_keyboard": [
+                [{"text": f"💳 Pay Monthly (₦{PAYSTACK_MONTHLY_PRICE_NGN:,})", "callback_data": "sub:pay:monthly"}],
+                [{"text": f"👑 Pay Lifetime VIP (₦{PAYSTACK_LIFETIME_PRICE_NGN:,})", "callback_data": "sub:pay:lifetime"}],
+                [{"text": "🎟️ Redeem Code", "callback_data": "gate:redeem_code"}]
+            ]
+        }
+        await send_telegram(chat_id, text, reply_markup=kb)
+        return
     elif cmd == "/admin":
         if not is_admin:
             await send_telegram(chat_id, "⛔ Admin only.")
@@ -4065,6 +4236,79 @@ async def handle_callback(update, tg_client):
 
     is_admin = is_admin_chat(chat_str)
     max_slots = get_max_slots(chat_str)
+
+
+
+    if action == "otp:resend":
+        flow = get_login_flow(chat_str)
+        if not flow:
+            await answer_callback_query(cq_id, "No active login session.", show_alert=True)
+            return
+        ok, msg_res, _ = await chow_request_otp(flow.get("phone"), flow.get("country_code", "NG"))
+        await answer_callback_query(cq_id, msg_res, show_alert=True)
+        return
+    elif action == "otp:cancel":
+        clear_login_flow(chat_str)
+        await answer_callback_query(cq_id, "Login cancelled.")
+        await edit_message_text(chat_id, msg_id, "❌ Login session cancelled.", reply_markup=None)
+        return
+
+    if action.startswith("sub:"):
+        parts = action.split(":")
+        sub_cmd = parts[1] if len(parts) > 1 else ""
+        if sub_cmd == "pay":
+            ptype = parts[2] if len(parts) > 2 else "monthly"
+            auth_url, ref = await initialize_paystack_transaction(chat_id, ptype)
+            if not auth_url:
+                await answer_callback_query(cq_id, f"Error: {ref}", show_alert=True)
+                return
+            kb = {
+                "inline_keyboard": [
+                    [{"text": "🔗 Complete Payment on Paystack", "url": auth_url}],
+                    [{"text": "✅ I've Paid — Verify Now", "callback_data": f"sub:verify:{ref}"}],
+                    [{"text": "« Back", "callback_data": "gate:check_sub"}]
+                ]
+            }
+            await edit_message_text(
+                chat_id, msg_id,
+                f"💳 *Paystack Checkout*\n\n• Plan: `{ptype.upper()}`\n• Reference: `{ref}`\n\nTap the button below to complete your payment securely on Paystack, then tap Verify.",
+                reply_markup=kb
+            )
+            await answer_callback_query(cq_id, "Checkout initialized.")
+            return
+        elif sub_cmd == "verify":
+            ref = parts[2] if len(parts) > 2 else ""
+            ok, msg_res = await verify_paystack_transaction(ref, chat_id)
+            await answer_callback_query(cq_id, msg_res, show_alert=True)
+            if ok:
+                await render_subscription_gate(chat_id, msg_id, chat_str)
+            return
+        elif sub_cmd == "status" or action == "sub:status":
+            users = load_json(USERS_FILE)
+            u = users.get(str(chat_str), {})
+            pt = u.get("plan_type", "none")
+            exp = u.get("expires_at")
+            exp_str = "Lifetime / None"
+            if exp:
+                exp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(exp))
+            text = (
+                "💎 *Subscription Status*\n\n"
+                f"• *Current Plan*: `{pt.upper()}`\n"
+                f"• *Expires*: `{exp_str}`\n"
+                f"• *Monthly Price*: ₦{PAYSTACK_MONTHLY_PRICE_NGN:,}\n"
+                f"• *Lifetime VIP Price*: ₦{PAYSTACK_LIFETIME_PRICE_NGN:,}"
+            )
+            kb = {
+                "inline_keyboard": [
+                    [{"text": f"💳 Pay Monthly (₦{PAYSTACK_MONTHLY_PRICE_NGN:,})", "callback_data": "sub:pay:monthly"}],
+                    [{"text": f"👑 Pay Lifetime VIP (₦{PAYSTACK_LIFETIME_PRICE_NGN:,})", "callback_data": "sub:pay:lifetime"}],
+                    [{"text": "🎟️ Redeem Code", "callback_data": "gate:redeem_code"}],
+                    [{"text": "« Back to Menu", "callback_data": "btn_status"}]
+                ]
+            }
+            await edit_message_text(chat_id, msg_id, text, reply_markup=kb)
+            await answer_callback_query(cq_id, "")
+            return
 
     if action.startswith("adm:"):
         await handle_admin_callbacks(cq_id, chat_id, msg_id, chat_str, action)
@@ -4677,6 +4921,25 @@ async def main():
 
     if _ai_enabled():
         spawn_bg(_ai_warm_models())
+
+    if TELEGRAM_BOT_TOKEN:
+        async def _set_commands():
+            try:
+                cmds = [
+                    {"command": "start", "description": "Open main dashboard"},
+                    {"command": "subscribe", "description": "View subscription status & Paystack checkout"},
+                    {"command": "admin", "description": "Open Admin Command Center"},
+                    {"command": "cancel", "description": "Cancel active operation"},
+                    {"command": "guide", "description": "Read bot guide"}
+                ]
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    await client.post(
+                        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setMyCommands",
+                        json={"commands": cmds}
+                    )
+            except Exception as e:
+                print(f"[boot] setMyCommands error: {e}", flush=True)
+        spawn_bg(_set_commands())
 
     workers = [asyncio.create_task(worker()) for _ in range(WORKER_COUNT)]
     try:
