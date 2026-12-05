@@ -3818,6 +3818,24 @@ def run_http_server():
 # ---------------------------------------------------------------------------
 # Telegram menu / command handling
 # ---------------------------------------------------------------------------
+def build_dashboard_view(chat_str, is_admin=False):
+    chat_str = str(chat_str)
+    text = menu_text(chat_str)
+    kb = build_control_keyboard(chat_str, is_admin)
+    return text, kb
+
+async def show_main_dashboard(chat_id, chat_str, message_id=None, is_admin=False):
+    chat_str = str(chat_str)
+    text, kb = build_dashboard_view(chat_str, is_admin)
+    if message_id:
+        try:
+            await edit_message_text(chat_id, message_id, text, reply_markup=kb)
+            return
+        except Exception as e:
+            if "message is not modified" in str(e).lower():
+                return
+    await send_telegram(chat_id, text, reply_markup=kb)
+
 def menu_text(chat_str):
     chat_str = str(chat_str)
     max_slots = get_max_slots(chat_str)
@@ -3913,8 +3931,7 @@ async def handle_command(chat_id, chat_str, text, is_admin):
     arg = parts[1].strip() if len(parts) > 1 else ""
 
     if cmd in ("/start", "/help"):
-        await send_telegram(chat_id, menu_text(chat_str),
-                            reply_markup=build_control_keyboard(chat_str, is_admin))
+        await show_main_dashboard(chat_id, chat_str, is_admin=is_admin)
     elif cmd == "/guide":
         await send_telegram(chat_id, GUIDE_TEXT)
     elif cmd == "/subscribe":
@@ -4428,7 +4445,7 @@ async def handle_callback(update, tg_client):
             f"📜 *Recent:*\n{snippet}")
     elif action == "btn_status":
         await answer_callback_query(cq_id, "Refreshed")
-        await send_telegram(chat_id, menu_text(chat_str))
+        await show_main_dashboard(chat_id, chat_str, message_id=msg_id, is_admin=is_admin)
     elif action == "btn_guide":
         await answer_callback_query(cq_id, "Guide")
         await send_telegram(chat_id, GUIDE_TEXT)
@@ -4442,8 +4459,7 @@ async def handle_callback(update, tg_client):
         await send_telegram(chat_id, LOGIN_HELP_TEXT)
     elif action == "btn_main_menu":
         await answer_callback_query(cq_id, "Main menu")
-        await edit_message_text(chat_id, msg_id, menu_text(chat_str),
-                                build_control_keyboard(chat_str, is_admin))
+        await show_main_dashboard(chat_id, chat_str, message_id=msg_id, is_admin=is_admin)
     elif action == "btn_admin_stats":
         await answer_callback_query(cq_id, "Stats")
         if not is_admin:
