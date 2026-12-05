@@ -19,14 +19,15 @@ def country_label(cc):
     return str(cc or "NG").upper()
 
 def phone_label(cc, phone):
-    p_clean = str(phone or "").strip()
-    if p_clean.startswith("+"):
-        return p_clean
-    if p_clean.startswith("234") and len(p_clean) > 10:
-        return f"+{p_clean}"
-    if p_clean.startswith("0"):
-        p_clean = p_clean[1:]
-    return f"+234{p_clean}"
+    p_str = str(phone or "").strip()
+    cc_up = str(cc or "").upper()
+    if cc_up == "NG":
+        if p_str.startswith("0"):
+            return f"+234 {p_str[1:]}"
+        return f"+234 {p_str}"
+    elif cc_up == "US":
+        return f"+1 {p_str}"
+    return f"+{cc_up} {p_str}"
 
 def mask_phone(phone):
     p = str(phone or "")
@@ -300,20 +301,35 @@ def _parse_login_arg(arg):
     if not arg_str:
         return "NG", "", "empty"
     parts = arg_str.split()
-    if len(parts) >= 2 and len(parts[0]) <= 3 and parts[0].isalpha():
+    
+    if len(parts) >= 2 and len(parts[0]) == 2 and parts[0].isalpha():
         cc = parts[0].upper()
-        num = "".join(parts[1:])
+        raw_num = "".join(parts[1:])
     else:
-        cc = "NG"
-        num = "".join(parts)
-    num_clean = "".join(c for c in num if c.isdigit() or c == "+")
-    if num_clean.startswith("0"):
-        num_clean = "+234" + num_clean[1:]
-    elif num_clean.startswith("234") and not num_clean.startswith("+"):
-        num_clean = "+" + num_clean
-    elif not num_clean.startswith("+"):
-        num_clean = "+234" + num_clean
-    return cc, num_clean, ""
+        raw_num = "".join(parts)
+        digits_only = "".join(c for c in raw_num if c.isdigit())
+        if raw_num.startswith("+1") or (digits_only.startswith("1") and len(digits_only) == 11):
+            cc = "US"
+        else:
+            cc = "NG"
+
+    digits = "".join(c for c in raw_num if c.isdigit())
+    if cc == "NG":
+        if digits.startswith("234") and len(digits) > 10:
+            digits = digits[3:]
+        if not digits.startswith("0"):
+            num = "0" + digits
+        else:
+            num = digits
+    elif cc == "US":
+        if digits.startswith("1") and len(digits) == 11:
+            digits = digits[1:]
+        num = digits
+    else:
+        num = digits
+
+    return cc, num, ""
+
 
 
 USERS_FILE = _data_file("users.json")
