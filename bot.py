@@ -45,16 +45,65 @@ def human_seconds(secs):
         return "soon"
 
 def token_seconds_left(token):
+    if not token or str(token).count(".") != 2:
+        return None
+    try:
+        parts = str(token).split(".")
+        payload_b64 = parts[1] + "==="
+        import base64
+        decoded = base64.urlsafe_b64decode(payload_b64.encode("utf-8"))
+        data = json.loads(decoded.decode("utf-8", errors="ignore"))
+        exp = data.get("exp")
+        if exp:
+            return float(exp) - time.time()
+    except Exception:
+        pass
     return None
 
 def set_slot_active_state(chat_str, slot, active):
-    pass
+    chat_str, slot = str(chat_str), str(slot)
+    states = load_json(_data_file("slot_states.json"))
+    user_st = states.setdefault(chat_str, {})
+    user_st[slot] = bool(active)
+    save_json(_data_file("slot_states.json"), states)
+
+def is_slot_active_state(chat_str, slot):
+    chat_str, slot = str(chat_str), str(slot)
+    states = load_json(_data_file("slot_states.json"))
+    return bool(states.get(chat_str, {}).get(slot, False))
 
 def set_slot_phone(chat_str, slot, phone):
-    pass
+    chat_str, slot = str(chat_str), str(slot)
+    tokens_db = load_json(TOKENS_FILE)
+    user_slots = tokens_db.setdefault(chat_str, {})
+    slot_entry = user_slots.setdefault(slot, {})
+    if isinstance(slot_entry, dict):
+        slot_entry["phone"] = str(phone or "").strip()
+    elif isinstance(slot_entry, str):
+        user_slots[slot] = {"token": slot_entry, "phone": str(phone or "").strip(), "origin": "otp"}
+    save_json(TOKENS_FILE, tokens_db)
 
 def store_slot_token(chat_str, slot, token, origin="otp", phone=None, country_code=None, cookies=None):
-    pass
+    chat_str, slot = str(chat_str), str(slot)
+    tokens_db = load_json(TOKENS_FILE)
+    user_slots = tokens_db.setdefault(chat_str, {})
+    existing = user_slots.get(slot, {})
+    if isinstance(existing, str):
+        existing = {"token": existing}
+    elif not isinstance(existing, dict):
+        existing = {}
+    
+    existing["token"] = str(token).strip()
+    existing["origin"] = str(origin)
+    if phone:
+        existing["phone"] = str(phone).strip()
+    if country_code:
+        existing["country_code"] = str(country_code).upper()
+    if cookies:
+        existing["cookies"] = cookies
+    
+    user_slots[slot] = existing
+    save_json(TOKENS_FILE, tokens_db)
 
 def render_subscription_gate(chat_id, msg_id=None, chat_str=None):
     pass
@@ -1452,14 +1501,54 @@ async def chow_validate_otp(phone, otp, country_code=None, auth_payload=None):
         payload = {"otp": str(otp).strip(), "phone": phone, "role": CHOW_AUTH_ROLE}
         if country_code:
             payload["country_code"] = str(country_code).upper()
+
+    print(f"[auth] POST /auth/login/validate-otp payload phone={phone}", flush=True)
     res, body = await _auth_post("/auth/login/validate-otp", payload)
+    
+    status = res.status_code if res is not None else "None"
+    headers_dict = dict(res.headers) if res is not None and hasattr(res, "headers") else {}
+    body_keys = list(body.keys()) if isinstance(body, dict) else []
+    data_dict = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+    data_keys = list(data_dict.keys()) if isinstance(data_dict, dict) else []
+    
+    print(f"[auth] POST /auth/login/validate-otp -> status={status} body_keys={body_keys} data_keys={data_keys} headers_count={len(headers_dict)}", flush=True)
+
     if res is None:
         return False, "Could not reach Chowdeck. Please try again.", {}
-    data = body.get("data") if isinstance(body.get("data"), dict) else {}
-    if res.status_code in (200, 201) and data.get("token"):
-        return True, str((body or {}).get("message") or "Signed in."), data
+
+    token = None
+    for k in ("token", "access_token", "auth_token", "jwt", "session_token"):
+        if data_dict.get(k):
+            token = str(data_dict.get(k))
+            break
+    if not token and isinstance(body, dict):
+        for k in ("token", "access_token", "auth_token", "jwt", "session_token"):
+            if body.get(k):
+                token = str(body.get(k))
+                break
+    if not token:
+        for sub_key in ("user", "auth", "account"):
+            sub = data_dict.get(sub_key)
+            if isinstance(sub, dict):
+                for k in ("token", "access_token", "auth_token", "jwt"):
+                    if sub.get(k):
+                        token = str(sub.get(k))
+                        break
+    if not token:
+        for hk, hv in headers_dict.items():
+            if hk.lower() in ("authorization", "x-auth-token", "x-access-token", "token"):
+                token = hv
+                if token.lower().startswith("bearer "):
+                    token = token[7:].strip()
+                break
+
+    if res.status_code in (200, 201) and token:
+        if not data_dict.get("token"):
+            data_dict["token"] = token
+        return True, str((body or {}).get("message") or "Signed in."), data_dict
+
     msg = str((body or {}).get("message") or "")
-    return False, msg or f"Code rejected (HTTP {res.status_code}).", data
+    return False, msg or f"Code rejected (HTTP {res.status_code}).", data_dict
 
 async def chow_resend_otp(phone, country_code, otp_type="sign_in"):
     res, body = await _auth_post(
@@ -1857,7 +1946,26 @@ async def complete_otp_login(chat_id, chat_str, code, flow):
             f"`/resendotp`, or `/cancelotp`.",
         )
         return False
-    token = str(data.get("token"))
+    token = data.get("token")
+    if not token:
+        keys_str = str(list(data.keys()) if isinstance(data, dict) else type(data).__name__)
+        await send_telegram(
+            chat_id,
+            "❌ Chowdeck returned a 200 but no session token was found.\n\n"
+            f"Raw response keys: {keys_str}. "
+            "Please try again or paste a token manually with `/settoken <token>`.",
+        )
+        return False
+
+    token = str(token).strip()
+    if token.lower() == "none" or not token:
+        await send_telegram(
+            chat_id,
+            "❌ Chowdeck returned an empty session token.\n\n"
+            "Please try again or paste a token manually with `/settoken <token>`.",
+        )
+        return False
+
     linked_phone = data.get("phone") or phone
     store_slot_token(
         chat_str, slot, token, phone=linked_phone, origin="login",
@@ -1918,7 +2026,7 @@ async def resend_login_otp(chat_id, chat_str):
 def looks_like_otp(text):
     return bool(re.fullmatch(r"\d{4}|\d{6}", str(text or "").strip()))
 
-async def maybe_handle_login_otp(chat_id, chat_str, text, reply_to, pending):
+async def maybe_handle_login_otp(chat_id, chat_str, text, reply_to, pending, msg_id=None):
     if not LOGIN_ENABLED:
         return False
     flow = get_login_flow(chat_str)
@@ -1932,6 +2040,11 @@ async def maybe_handle_login_otp(chat_id, chat_str, text, reply_to, pending):
     )
     if answering:
         return False
+    if msg_id:
+        try:
+            await _TG_CLIENT.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteMessage", json={"chat_id": chat_id, "message_id": msg_id})
+        except Exception:
+            pass
     await complete_otp_login(chat_id, chat_str, str(text).strip(), flow)
     return True
 
@@ -4766,7 +4879,7 @@ async def handle_text_update(update):
     pending = list_pending(chat_str)
     reply_to = (msg.get("reply_to_message") or {}).get("message_id")
 
-    if await maybe_handle_login_otp(chat_id, chat_str, text, reply_to, pending):
+    if await maybe_handle_login_otp(chat_id, chat_str, text, reply_to, pending, msg.get('message_id')):
         return
 
     if pending:
