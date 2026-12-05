@@ -205,6 +205,56 @@ def fulfill_paystack_txn(ref, uid, ptype):
     ))
 
 
+
+LOGIN_FLOW_FILE = _data_file("login_flows.json")
+
+def get_login_flow(chat_str):
+    flows = load_json(LOGIN_FLOW_FILE)
+    if not isinstance(flows, dict):
+        return None
+    flow = flows.get(str(chat_str))
+    if not isinstance(flow, dict):
+        return None
+    # Expire after 10 minutes
+    if time.time() - flow.get("ts", 0) > 600:
+        clear_login_flow(chat_str)
+        return None
+    return flow
+
+def set_login_flow(chat_str, flow):
+    flows = load_json(LOGIN_FLOW_FILE)
+    if not isinstance(flows, dict):
+        flows = {}
+    flows[str(chat_str)] = flow
+    save_json(LOGIN_FLOW_FILE, flows)
+
+def clear_login_flow(chat_str):
+    flows = load_json(LOGIN_FLOW_FILE)
+    if isinstance(flows, dict) and str(chat_str) in flows:
+        del flows[str(chat_str)]
+        save_json(LOGIN_FLOW_FILE, flows)
+
+def _parse_login_arg(arg):
+    arg_str = str(arg or "").strip()
+    if not arg_str:
+        return "NG", "", "empty"
+    parts = arg_str.split()
+    if len(parts) >= 2 and len(parts[0]) <= 3 and parts[0].isalpha():
+        cc = parts[0].upper()
+        num = "".join(parts[1:])
+    else:
+        cc = "NG"
+        num = "".join(parts)
+    num_clean = "".join(c for c in num if c.isdigit() or c == "+")
+    if num_clean.startswith("0"):
+        num_clean = "+234" + num_clean[1:]
+    elif num_clean.startswith("234") and not num_clean.startswith("+"):
+        num_clean = "+" + num_clean
+    elif not num_clean.startswith("+"):
+        num_clean = "+234" + num_clean
+    return cc, num_clean, ""
+
+
 USERS_FILE = _data_file("users.json")
 
 
