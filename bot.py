@@ -718,8 +718,6 @@ async def send_paywall(chat_id, user):
         "inline_keyboard": [
             [{"text": f"💳 Pay Monthly (₦{PAYSTACK_MONTHLY_PRICE_NGN:,})", "callback_data": "sub:pay:monthly"}],
             [{"text": f"👑 Pay Lifetime VIP (₦{PAYSTACK_LIFETIME_PRICE_NGN:,})", "callback_data": "sub:pay:lifetime"}],
-            [{"text": "💬 Subscribe / Contact Admin", "url": f"https://t.me/{ADMIN_USERNAME}"}],
-            [{"text": "🎟️ Redeem Promo / Invite Code", "callback_data": "gate:redeem_code"}],
             [{"text": "🔄 Check Subscription Status", "callback_data": "gate:check_sub"}]
         ]
     }
@@ -1216,278 +1214,33 @@ class _MockResponse:
     def json(self): return self._body
 
 async def _auth_post(path, payload, token=None):
-    headers = dict(_CHOW_HEADERS_BASE)
+    headers = dict(_CHOW_MOBILE_HEADERS)
     if token:
         headers["Authorization"] = f"Bearer {token}"
         
     target_url = _auth_url(path)
-    fs_url = os.getenv("FLARESOLVERR_URL", "").strip()
-
-    try:
-        if fs_url:
-            fs_payload = {
-                "cmd": "request.post",
-                "url": target_url,
-                "postData": json.dumps(payload),
-                "headers": {"Content-Type": "application/json"},
-                "maxTimeout": 25000
-            }
-            res = await httpx.AsyncClient(timeout=30.0).post(
-                f"{fs_url}/v1", json=fs_payload
-            )
-            fs_data = res.json()
-            
-            if fs_data.get("status") == "ok":
-                html_response = fs_data.get("solution", {}).get("response", "")
-                status_code = fs_data.get("solution", {}).get("status", 200)
-                
-                match = re.search(r'>\s*(\{.*?\})\s*<', html_response, re.DOTALL)
-                json_str = match.group(1) if match else html_response.strip()
-                
-                try:
-                    body = json.loads(json_str)
-                except json.JSONDecodeError:
-                    body = {"message": "Failed to parse browser JSON"}
-                    
-                if LOG_RAW_AUTH:
-                    print(f"[fs-auth] {path} -> {status_code} {json_str[:400]}", flush=True)
-                return _MockResponse(status_code, body), body
-
-        res = await _AUTH_CLIENT.post(target_url, json=payload, headers=headers)
-        body = _safe_json(res)
-        if res.status_code in (403, 401) or not body:
-            # Fallback to cffi_requests AsyncSession with chrome124 impersonation to bypass Cloudflare without needing Playwright native binaries
-            try:
+    
+    # Try cffi_requests with chrome124 impersonation first for robust Cloudflare bypass
+    for attempt in range(2):
+        try:
+            # On attempt 0 use standard client/proxy, on attempt 1 try direct fallback if PROXY_URL was used
+            if attempt == 1 and PROXY_URL:
                 cffi_res = await cffi_requests.post(target_url, json=payload, headers=headers, impersonate="chrome124", timeout=30.0)
-                cffi_body = _safe_json(cffi_res)
-                if cffi_res.status_code not in (403, 401) and cffi_body:
-                    return cffi_res, cffi_body
-            except Exception as cffi_e:
-                pass
-        if res.status_code in (403, 401) or not body:
-            async with async_playwright() as p:
-                browser = await p.chromium.launch(
-                    headless=True,
-                    args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-blink-features=AutomationControlled"]
-                )
-                context = await browser.newContext(
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                )
-                page = await context.new_page()
-                await page.goto("https://chowdeck.com/store", wait_until="domcontentloaded", timeout=30000)
-                eval_script = '''
-                async (args) => {
-                    const [url, data] = args;
-                    const resp = await fetch(url, {
-                        method: "POST",
-                        headers: {"Content-Type": "application/json"},
-                        body: JSON.stringify(data)
-                    });
-                    const text = await resp.text();
-                    try {
-                        return { status: resp.status, body: JSON.parse(text) };
-                    } catch (e) {
-                        return { status: resp.status, body: { raw: text } };
-                    }
-                }
-                '''
-                result = await page.evaluate(eval_script, [target_url, payload])
-                await browser.close()
-                return _MockResponse(result["status"], result["body"]), result["body"]
-    except Exception as e:  # noqa: BLE001
-        return None, {"message": str(e)}
-        
-    if LOG_RAW_AUTH:
-        print(f"[auth-raw] {path} -> {res.status_code} {json.dumps(body)[:400]}", flush=True)
-    return res, body
+            else:
+                res = await _AUTH_CLIENT.post(target_url, json=payload, headers=headers, timeout=30.0)
+                body = _safe_json(res)
+                print(f"[auth] POST {target_url} -> status={res.status_code} body={str(body)[:200]}", flush=True)
+                return res, body
 
-def _failure_reason(body):
-    for src in (body or {}, (body or {}).get("data") or {}):
-        if not isinstance(src, dict):
-            continue
-        for key in ("failureReason", "failure_reason", "reason", "code", "error"):
-            val = src.get(key)
-            if val:
-                return str(val)
-    return ""
-
-def _iso_from_dial(digits):
-    for pref in _DIAL_PREFIXES:
-        if digits.startswith(pref):
-            rest = digits[len(pref):]
-            if 6 <= len(rest) <= 12:
-                return _DIAL_TO_ISO[pref], rest
-    return None, digits
-
-def _normalise_phone(raw, country_code=None):
-    text = str(raw or "").strip()
-    digits = re.sub(r"\D", "", text)
-    cc = (country_code or "").strip().upper() or None
-    if cc and not re.fullmatch(r"[A-Z]{2}", cc):
-        cc = None
-
-    if text.startswith("+") or digits.startswith("00"):
-        probe = digits[2:] if digits.startswith("00") else digits
-        iso, rest = _iso_from_dial(probe)
-        if iso:
-            cc, digits = iso, rest
-        elif digits.startswith("00"):
-            digits = digits[2:]
-    if cc is None:
-        cc = CHOW_COUNTRY_CODE
-
-    if country_code is None and len(digits) == 11 and digits.startswith("1"):
-        cc, digits = "US", digits[1:]
-
-    if cc in _NANP_CC:
-        if len(digits) == 11 and digits.startswith("1"):
-            digits = digits[1:]
-    else:
-        dial = _DIAL_BY_ISO.get(cc)
-        if len(digits) > 11 and dial and digits.startswith(dial):
-            digits = digits[len(dial):]
-        if cc in _TRUNK_ZERO_CC and len(digits) >= 8 and digits.startswith("0"):
-            digits = digits[1:]
-    return cc, digits
-
-def _alt_national_form(cc, digits):
-    dial = _DIAL_BY_ISO.get(str(cc or "").upper())
-    if not dial or str(digits).startswith(dial):
-        return None
-    return f"{dial}{digits}"
-
-def _parse_login_arg(arg):
-    parts = [p for p in re.split(r"[\s,]+", str(arg or "").strip()) if p]
-    cc_hint, nums = None, []
-    for token in parts:
-        if re.fullmatch(r"[A-Za-z]{2}", token):
-            cc_hint = token.upper()
-        elif re.fullmatch(r"\+?[\d()\- .]+", token) and re.search(r"\d", token):
-            nums.append(token)
-    if not nums:
-        return cc_hint or CHOW_COUNTRY_CODE, "", "no number"
-    cc, national = _normalise_phone(" ".join(nums), cc_hint)
-    return cc, national, ""
-
-_COUNTRY_LABELS = {
-    "NG": "Nigeria", "US": "United States", "CA": "Canada", "GB": "United Kingdom",
-    "GH": "Ghana", "KE": "Kenya", "ZA": "South Africa", "IN": "India",
-}
-
-def country_label(cc):
-    cc = str(cc or "").upper()
-    return _COUNTRY_LABELS.get(cc, cc or "?")
-
-def phone_label(cc, digits):
-    dial = _DIAL_BY_ISO.get(str(cc or "").upper(), "")
-    return f"+{dial} {mask_phone_mid(digits)}" if dial else mask_phone_mid(digits)
-
-def mask_phone_mid(digits):
-    d = re.sub(r"\D", "", str(digits or ""))
-    if len(d) <= 4:
-        return d
-    return f"{d[:3]}****{d[-3:]}"
-
-def mask_phone(digits):
-    d = str(digits or "")
-    if len(d) <= 4:
-        return d
-    return f"{d[:3]}****{d[-3:]}"
-
-def get_login_flow(chat_str):
-    flow = load_json(LOGIN_FLOW_FILE).get(str(chat_str))
-    if not isinstance(flow, dict):
-        return None
-    if time.time() - float(flow.get("ts") or 0) > OTP_FLOW_TTL:
-        clear_login_flow(chat_str)
-        return None
-    return flow
-
-def set_login_flow(chat_str, flow):
-    store = load_json(LOGIN_FLOW_FILE)
-    store[str(chat_str)] = flow
-    save_json(LOGIN_FLOW_FILE, store)
-
-def clear_login_flow(chat_str):
-    store = load_json(LOGIN_FLOW_FILE)
-    if str(chat_str) in store:
-        del store[str(chat_str)]
-        save_json(LOGIN_FLOW_FILE, store)
-
-def token_exp_ts(token):
-    try:
-        payload = parse_jwt_payload(token) or {}
-    except Exception:  # noqa: BLE001
-        return None
-    exp = payload.get("exp")
-    try:
-        return float(exp) if exp is not None else None
-    except (TypeError, ValueError):
-        return None
-
-def token_seconds_left(token):
-    exp = token_exp_ts(token)
-    if exp is None:
-        return None
-    return exp - time.time()
-
-def human_seconds(seconds):
-    seconds = int(max(0, seconds))
-    if seconds >= 86400:
-        return f"{seconds // 86400}d {(seconds % 86400) // 3600}h"
-    if seconds >= 3600:
-        return f"{seconds // 3600}h {(seconds % 3600) // 60}m"
-    if seconds >= 60:
-        return f"{seconds // 60}m"
-    return f"{seconds}s"
-
-def set_slot_active_state(chat_str, slot_id, value):
-    toggles = load_json(ACCOUNT_TOGGLES_FILE)
-    user_toggles = toggles.setdefault(str(chat_str), {})
-    user_toggles[str(slot_id)] = bool(value)
-    save_json(ACCOUNT_TOGGLES_FILE, toggles)
-    return bool(value)
-
-def set_slot_phone(chat_str, slot_id, phone, country_code=None):
-    tokens_db = load_json(TOKENS_FILE)
-    entry = (tokens_db.get(str(chat_str)) or {}).get(str(slot_id))
-    if isinstance(entry, dict) and phone:
-        entry["phone"] = str(phone)[:15]
-        if country_code:
-            entry["country_code"] = str(country_code).upper()[:2]
-        save_json(TOKENS_FILE, tokens_db)
-
-def store_slot_token(chat_str, slot, token, *, phone=None, cookies=None, origin="login", country_code=None):
-    tokens_db = load_json(TOKENS_FILE)
-    user_slots = tokens_db.setdefault(str(chat_str), {})
-    entry = user_slots.get(str(slot))
-    if not isinstance(entry, dict):
-        entry = {}
-    entry["token"] = token
-    if cookies is not None:
-        entry["cookies"] = cookies
-    if phone:
-        entry["phone"] = str(phone)[:15]
-    if country_code:
-        entry["country_code"] = str(country_code).upper()[:2]
-    entry["origin"] = origin
-    entry["token_exp"] = token_exp_ts(token)
-    entry["linked_at"] = time.time()
-    user_slots[str(slot)] = entry
-    save_json(TOKENS_FILE, tokens_db)
-    return entry
-
-async def chow_validate_phone(phone, country_code):
-    res, body = await _auth_post(
-        "/auth/phone/validate", {"phone": phone, "country_code": country_code}
-    )
-    if res is None or res.status_code != 200:
-        return None
-    data = body.get("data") if isinstance(body.get("data"), dict) else {}
-    val = data.get("is_valid")
-    if val is None and isinstance(data.get("data"), dict):
-        val = data["data"].get("is_valid")
-    return bool(val) if val is not None else None
+            body = _safe_json(cffi_res)
+            print(f"[auth-cffi] POST {target_url} -> status={cffi_res.status_code} body={str(body)[:200]}", flush=True)
+            return cffi_res, body
+        except Exception as e:
+            print(f"[auth] POST {target_url} attempt {attempt+1} error: {e}", flush=True)
+            if attempt == 1:
+                return None, {"message": f"Network/Proxy Error: {str(e)}"}
+    
+    return None, {"message": "Could not reach Chowdeck after retries."}
 
 async def chow_request_otp(phone, country_code):
     res, body = await _auth_post(
@@ -3876,6 +3629,22 @@ async def handle_command(chat_id, chat_str, text, is_admin):
         }
         await send_telegram(chat_id, text, reply_markup=kb)
         return
+    elif cmd == "/redeem":
+        if arg:
+            # Simulate redeem code execution
+            # We can invoke redemption logic or set awaiting promo
+            _awaiting_promo[chat_str] = True
+            await handle_text_update({
+                "message": {
+                    "chat": {"id": chat_id},
+                    "from": {"id": chat_id, "username": "", "first_name": ""},
+                    "text": arg
+                }
+            })
+        else:
+            _awaiting_promo[chat_str] = True
+            await send_telegram(chat_id, "🎟️ Please send your bonus or gift code in this chat:")
+        return
     elif cmd == "/admin":
         if not is_admin:
             await send_telegram(chat_id, "⛔ Admin only.")
@@ -4302,7 +4071,7 @@ async def handle_callback(update, tg_client):
                 "inline_keyboard": [
                     [{"text": f"💳 Pay Monthly (₦{PAYSTACK_MONTHLY_PRICE_NGN:,})", "callback_data": "sub:pay:monthly"}],
                     [{"text": f"👑 Pay Lifetime VIP (₦{PAYSTACK_LIFETIME_PRICE_NGN:,})", "callback_data": "sub:pay:lifetime"}],
-                    [{"text": "🎟️ Redeem Code", "callback_data": "gate:redeem_code"}],
+                    [{"text": "🎟️ Redeem Bonus / Gift Code", "callback_data": "gate:redeem_code"}],
                     [{"text": "« Back to Menu", "callback_data": "btn_status"}]
                 ]
             }
@@ -4923,23 +4692,13 @@ async def main():
         spawn_bg(_ai_warm_models())
 
     if TELEGRAM_BOT_TOKEN:
-        async def _set_commands():
+        async def _del_commands():
             try:
-                cmds = [
-                    {"command": "start", "description": "Open main dashboard"},
-                    {"command": "subscribe", "description": "View subscription status & Paystack checkout"},
-                    {"command": "admin", "description": "Open Admin Command Center"},
-                    {"command": "cancel", "description": "Cancel active operation"},
-                    {"command": "guide", "description": "Read bot guide"}
-                ]
                 async with httpx.AsyncClient(timeout=10.0) as client:
-                    await client.post(
-                        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setMyCommands",
-                        json={"commands": cmds}
-                    )
+                    await client.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteMyCommands")
             except Exception as e:
-                print(f"[boot] setMyCommands error: {e}", flush=True)
-        spawn_bg(_set_commands())
+                print(f"[boot] deleteMyCommands error: {e}", flush=True)
+        spawn_bg(_del_commands())
 
     workers = [asyncio.create_task(worker()) for _ in range(WORKER_COUNT)]
     try:
