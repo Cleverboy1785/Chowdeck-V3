@@ -622,6 +622,9 @@ async def fetch_fxtwitter(
         res = await client.get(url, params=params, headers={"User-Agent": USER_AGENT})
     except Exception as e:
         return [], f"fxtwitter request error: {e}"
+    # 204 No Content is a valid "no new posts" response: not an error and no body to parse.
+    if res.status_code == 204:
+        return [], None
     if res.status_code != 200:
         return [], f"fxtwitter http {res.status_code}"
     try:
