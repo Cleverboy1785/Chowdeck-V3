@@ -150,6 +150,8 @@ import httpx
 from playwright.async_api import async_playwright
 from curl_cffi import requests as cffi_requests
 
+import x_watcher
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -164,6 +166,15 @@ ALLOW_INSECURE_WEBHOOK = os.getenv("ALLOW_INSECURE_WEBHOOK", "").strip().lower()
 )
 PORT = int(os.getenv("PORT", "8080"))
 OCR_API_KEY = os.getenv("OCR_API_KEY", "helloworld").strip() or "helloworld"
+
+# Batch 6: X watcher + flagged DM/auto-claim features (all off by default)
+def _env_flag(name):
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+X_WATCHER_ENABLED = _env_flag("ENABLE_X_WATCHER")
+ENABLE_DM_DROP_ALERTS = _env_flag("ENABLE_DM_DROP_ALERTS")
+ENABLE_AUTO_CLAIM = _env_flag("ENABLE_AUTO_CLAIM")
+ENABLE_CHANNEL_PROOF_REPLY = _env_flag("ENABLE_CHANNEL_PROOF_REPLY")
 
 ADMIN_MAX_SLOTS = max(1, int(os.getenv("ADMIN_MAX_SLOTS", "20")))
 USER_MAX_SLOTS = max(1, int(os.getenv("USER_MAX_SLOTS", "10")))
@@ -206,6 +217,8 @@ PORTFOLIO_FILE = _data_file("portfolio.json")
 LINKED_ACCOUNTS_FILE = _data_file("linked_accounts.json")
 WHITELIST_FILE = _data_file("whitelist.json")
 INVITE_CODES_FILE = _data_file("invite_codes.json")
+SEEN_TWEETS_FILE = _data_file("seen_tweets.json")
+DISPATCHED_CODES_FILE = _data_file("dispatched_codes.json")
 
 PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY", "").strip()
 PAYSTACK_MONTHLY_PRICE_NGN = int(os.getenv("PAYSTACK_MONTHLY_PRICE_NGN", "5000").strip() or "5000")
@@ -1895,6 +1908,7 @@ async def start_otp_login(chat_id, chat_str, arg):
                 cc_try = [cc_try[1]]
     if not ok:
         hint = ""
+        reason = message or ""
         low = f"{message} {reason}".lower()
         if "exist" in low or "not found" in low or "invalid" in low:
             hint = "\n\nCheck the number and try again with `/login <phone>`."
@@ -2849,6 +2863,27 @@ async def answer_callback_query(callback_query_id, text="", show_alert=False):
         )
     except Exception as e:  # noqa: BLE001
         print(f"[tg] callback answer error: {e}", flush=True)
+
+_BOT_USERNAME_CACHE = {"username": "", "fetched_at": 0.0}
+
+async def get_bot_username(force=False):
+    """Return the bot @username, cached via a direct getMe call on _TG_CLIENT."""
+    cached = str(_BOT_USERNAME_CACHE.get("username") or "")
+    if cached and not force:
+        return cached
+    if not TELEGRAM_BOT_TOKEN:
+        return cached
+    try:
+        res = await _TG_CLIENT.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getMe")
+        if res.status_code == 200:
+            uname = str((res.json().get("result") or {}).get("username") or "").strip().lstrip("@")
+            if uname:
+                _BOT_USERNAME_CACHE["username"] = uname
+                _BOT_USERNAME_CACHE["fetched_at"] = time.time()
+                return uname
+    except Exception as e:  # noqa: BLE001
+        print(f"[tg] getMe error: {e}", flush=True)
+    return cached
 
 async def edit_message_text(chat_id, message_id, text, reply_markup=None, parse_mode="Markdown"):
     if not TELEGRAM_BOT_TOKEN:
@@ -3925,12 +3960,258 @@ async def refresh_all_phones(chat_str):
         save_json(TOKENS_FILE, tokens_db)
     return updated
 
+# ---------------------------------------------------------------------------
+# Batch 6: Channel deep-link alerts, flagged DM 1-tap, auto-claim & proof
+# ---------------------------------------------------------------------------
+_CLAIM_LINK_COOLDOWN = {}
+_AUTO_CLAIM_SEM = asyncio.Semaphore(5)
+_DM_SEND_SEM = asyncio.Semaphore(15)
+
+def _safe_deeplink_code(code):
+    return re.sub(r"[^A-Za-z0-9_-]", "", str(code or ""))[:58]
+
+def _user_has_active_plan(user):
+    if not isinstance(user, dict):
+        return False
+    if user.get("is_blocked"):
+        return False
+    pt = user.get("plan_type", "none")
+    if pt == "lifetime":
+        return True
+    exp = user.get("expires_at")
+    return bool(exp and exp > time.time())
+
+async def send_channel_code_alert(code, tweet_id=None):
+    """Broadcast a detected code to the channel with a deep-link claim button."""
+    if not TELEGRAM_CHANNEL_ID or not get_channel_announce():
+        return None
+    clean_code = robust_clean_code(code) or str(code or "")
+    safe_code = _safe_deeplink_code(clean_code)
+    if not clean_code or not safe_code:
+        return None
+    bot_username = await get_bot_username()
+    text = (
+        f"⚡ *New Chowdeck code detected!*\n\n"
+        f"Code: `{clean_code}`\n"
+        f"⚡ Tap *Claim in Bot* before it runs out!"
+    )
+    reply_markup = None
+    if bot_username:
+        deep_link = f"https://t.me/{bot_username}?start=claim_{safe_code}"
+        reply_markup = {"inline_keyboard": [[{"text": "⚡ Claim in Bot", "url": deep_link}]]}
+    try:
+        return await send_telegram(TELEGRAM_CHANNEL_ID, text, reply_markup=reply_markup)
+    except Exception as e:  # noqa: BLE001
+        print(f"[x-watcher] channel alert error: {e}", flush=True)
+        return None
+
+async def broadcast_dm_drop_alert(code):
+    """Flagged: DM every active user a 1-tap 'Claim <code> Now' button."""
+    if not ENABLE_DM_DROP_ALERTS:
+        return
+    clean_code = robust_clean_code(code)
+    safe_code = _safe_deeplink_code(clean_code)
+    if not clean_code or not safe_code:
+        return
+    users = load_json(USERS_FILE) or {}
+    targets = []
+    for chat_str, user in list(users.items()):
+        if is_admin_chat(chat_str):
+            continue
+        if not _user_has_active_plan(user):
+            continue
+        chat_id = _to_int(chat_str)
+        if chat_id is not None:
+            targets.append(chat_id)
+    if not targets:
+        return
+
+    async def _send_dm(chat_id):
+        async with _DM_SEND_SEM:
+            try:
+                await send_telegram(
+                    chat_id,
+                    f"⚡ *Claim `{clean_code}` Now*",
+                    reply_markup={"inline_keyboard": [[
+                        {"text": f"⚡ Claim {clean_code} Now",
+                         "callback_data": f"claim_now:{safe_code}"}
+                    ]]},
+                )
+            except Exception as e:  # noqa: BLE001
+                print(f"[x-watcher] DM drop error {chat_id}: {e}", flush=True)
+
+    await asyncio.gather(*(_send_dm(cid) for cid in targets))
+
+async def auto_claim_for_users(code):
+    """Flagged: run the existing claim engine for active users, honouring pause."""
+    clean_code = robust_clean_code(code)
+    stats = {"users": 0, "claimed": 0, "prompted": 0, "congested": 0, "failed": 0}
+    if not clean_code:
+        return stats
+    tokens_db = load_json(TOKENS_FILE) or {}
+    users = load_json(USERS_FILE) or {}
+    targets = []
+    for chat_str, user in list(users.items()):
+        if is_admin_chat(chat_str):
+            continue
+        if not _user_has_active_plan(user):
+            continue
+        if not (tokens_db.get(str(chat_str)) or {}):
+            continue
+        targets.append(str(chat_str))
+    stats["users"] = len(targets)
+    if not targets:
+        return stats
+
+    async def _claim_one(chat_str):
+        async with _AUTO_CLAIM_SEM:
+            if not get_bot_active():
+                return None
+            try:
+                res = await _claim_and_report(
+                    chat_str, clean_code,
+                    label="Auto Claim",
+                    ack_text=None,
+                    notify_empty=False,
+                )
+                return res if isinstance(res, dict) else {}
+            except Exception as e:  # noqa: BLE001
+                print(f"[x-watcher] auto claim error {chat_str}: {e}", flush=True)
+                return {}
+
+    results = await asyncio.gather(*(_claim_one(c) for c in targets))
+    congested_codes = {429, 500, 502, 503, 504}
+    for res in results:
+        if not isinstance(res, dict):
+            continue
+        if res.get("ok"):
+            stats["claimed"] += 1
+        if res.get("prompted"):
+            stats["prompted"] += 1
+        for row in (res.get("results") or []):
+            if not isinstance(row, dict):
+                continue
+            status = row.get("status")
+            body = str(row.get("response") or "").lower()
+            if status in (200, 201):
+                continue
+            if status in congested_codes or "high demand" in body or "congest" in body:
+                stats["congested"] += 1
+            else:
+                stats["failed"] += 1
+    return stats
+
+async def send_channel_proof_reply(code, stats):
+    """Flagged: aggregate-only claim stats follow-up in the channel."""
+    if not ENABLE_CHANNEL_PROOF_REPLY:
+        return
+    if not TELEGRAM_CHANNEL_ID or not get_channel_announce():
+        return
+    if not isinstance(stats, dict) or stats.get("users", 0) <= 0:
+        return
+    clean_code = robust_clean_code(code) or str(code or "")
+    text = (
+        f"📊 *Claim stats for* `{clean_code}`\n\n"
+        f"👥 Users: `{stats.get('users', 0)}`\n"
+        f"✅ Claimed: `{stats.get('claimed', 0)}`\n"
+        f"⏳ Prompted: `{stats.get('prompted', 0)}`\n"
+        f"🚦 Congested: `{stats.get('congested', 0)}`\n"
+        f"❌ Failed: `{stats.get('failed', 0)}`"
+    )
+    try:
+        await broadcast_to_channel(text)
+    except Exception as e:  # noqa: BLE001
+        print(f"[x-watcher] channel proof error: {e}", flush=True)
+
+async def _dispatch_x_code(clean_code, source, tweet_id, tweet_text):
+    if not get_bot_active():
+        return
+    try:
+        await claim_code_global(clean_code, announce=False)
+    except Exception as e:  # noqa: BLE001
+        print(f"[x-watcher] admin claim error {clean_code}: {e}", flush=True)
+    if ENABLE_DM_DROP_ALERTS:
+        try:
+            await broadcast_dm_drop_alert(clean_code)
+        except Exception as e:  # noqa: BLE001
+            print(f"[x-watcher] dm drop error: {e}", flush=True)
+    stats = {"users": 0, "claimed": 0, "prompted": 0, "congested": 0, "failed": 0}
+    if ENABLE_AUTO_CLAIM:
+        try:
+            stats = await auto_claim_for_users(clean_code)
+        except Exception as e:  # noqa: BLE001
+            print(f"[x-watcher] auto-claim error {clean_code}: {e}", flush=True)
+    if ENABLE_CHANNEL_PROOF_REPLY:
+        try:
+            await send_channel_proof_reply(clean_code, stats)
+        except Exception as e:  # noqa: BLE001
+            print(f"[x-watcher] proof reply error: {e}", flush=True)
+
+async def on_code_detected(code, source, tweet_id, tweet_text, image_url=None):
+    """Called by x_watcher in-process when a new code is extracted."""
+    clean_code = robust_clean_code(code)
+    if not clean_code:
+        return
+    if not get_bot_active():
+        print(f"[x-watcher] code={clean_code} source={source} paused; skipping", flush=True)
+        return
+    print(
+        f"[x-watcher] detected code={clean_code} source={source} tweet={tweet_id}",
+        flush=True,
+    )
+    try:
+        await send_channel_code_alert(clean_code, tweet_id)
+    except Exception as e:  # noqa: BLE001
+        print(f"[x-watcher] channel alert failed: {e}", flush=True)
+    spawn_bg(_dispatch_x_code(clean_code, source, tweet_id, tweet_text))
+
+async def send_admin_alert(text):
+    if not ADMIN_CHAT_ID:
+        return
+    admin_id = _to_int(ADMIN_CHAT_ID)
+    if admin_id is None:
+        return
+    await send_telegram(admin_id, text)
+
+async def handle_deeplink_start(chat_id, chat_str, arg, is_admin=False):
+    """Handle /start claim_<CODE> from the channel button deep-link."""
+    raw = str(arg or "").strip()
+    if not raw.lower().startswith("claim_"):
+        return False
+    safe_code = raw.split("_", 1)[1] if "_" in raw else ""
+    code = robust_clean_code(safe_code)
+    if not (4 <= len(code) <= 24) or code in _IGNORE_TOKENS:
+        await send_telegram(
+            chat_id,
+            "⚠️ That claim link is invalid or expired. Send /start to open your dashboard.",
+        )
+        return True
+    now = time.time()
+    key = (str(chat_str), code)
+    if now - _CLAIM_LINK_COOLDOWN.get(key, 0.0) < 4.0:
+        await send_telegram(chat_id, f"⏳ Already claiming `{code}` — hold on a second…")
+        return True
+    _CLAIM_LINK_COOLDOWN[key] = now
+    if len(_CLAIM_LINK_COOLDOWN) > 2000:
+        cutoff = now - 60.0
+        for k in [k for k, ts in _CLAIM_LINK_COOLDOWN.items() if ts < cutoff]:
+            _CLAIM_LINK_COOLDOWN.pop(k, None)
+    print(f"[deeplink] claim_{safe_code} from chat {chat_str}", flush=True)
+    try:
+        _code_queue.put_nowait(("isolated", (str(chat_str), code)))
+    except asyncio.QueueFull:
+        await send_telegram(chat_id, "⚠️ Claim queue is busy, please try again.")
+    return True
+
 async def handle_command(chat_id, chat_str, text, is_admin):
     parts = text.split(" ", 1)
     cmd = parts[0].split("@", 1)[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
 
     if cmd in ("/start", "/help"):
+        if cmd == "/start" and arg.lower().startswith("claim_"):
+            if await handle_deeplink_start(chat_id, chat_str, arg, is_admin=is_admin):
+                return
         await show_main_dashboard(chat_id, chat_str, is_admin=is_admin)
     elif cmd == "/guide":
         await send_telegram(chat_id, GUIDE_TEXT)
@@ -4334,6 +4615,25 @@ async def handle_callback(update, tg_client):
 
     is_admin = is_admin_chat(chat_str)
     max_slots = get_max_slots(chat_str)
+
+    if action.startswith("claim_now:"):
+        safe_code = action.split(":", 1)[1]
+        code = robust_clean_code(safe_code)
+        if not (4 <= len(code) <= 24) or code in _IGNORE_TOKENS:
+            await answer_callback_query(cq_id, "⚠️ That code is invalid.", show_alert=True)
+            return
+        now = time.time()
+        key = (str(chat_str), code)
+        if now - _CLAIM_LINK_COOLDOWN.get(key, 0.0) < 4.0:
+            await answer_callback_query(cq_id, f"⏳ Already claiming {code} — hold on…")
+            return
+        _CLAIM_LINK_COOLDOWN[key] = now
+        await answer_callback_query(cq_id, f"⚡ Claiming {code} now…")
+        try:
+            _code_queue.put_nowait(("isolated", (str(chat_str), code)))
+        except asyncio.QueueFull:
+            await send_telegram(chat_id, "⚠️ Claim queue is busy, please try again.")
+        return
 
 
 
@@ -5035,6 +5335,23 @@ async def main():
         spawn_bg(_set_single_cmd())
 
     workers = [asyncio.create_task(worker()) for _ in range(WORKER_COUNT)]
+    if X_WATCHER_ENABLED:
+        try:
+            watcher = x_watcher.XWatcher(
+                on_code_detected=on_code_detected,
+                load_json=load_json,
+                save_json=save_json,
+                seen_file=SEEN_TWEETS_FILE,
+                dispatched_file=DISPATCHED_CODES_FILE,
+                is_active=get_bot_active,
+                alert_admin=send_admin_alert,
+                logger=lambda msg: print(msg, flush=True),
+            )
+            spawn_bg(watcher.run())
+            spawn_bg(get_bot_username())
+            print("[x-watcher] background task scheduled", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[x-watcher] failed to start: {e}", flush=True)
     try:
         await telegram_poller()
     finally:

@@ -1,0 +1,1102 @@
+"""Batch 6: Free 24/7 FxTwitter X Watcher + Image OCR.
+
+Isolated polling module for the Chowdeck Telegram bot. Started as a
+background asyncio task from bot.py only when ENABLE_X_WATCHER=true.
+It performs in-process integration with bot.py through injected callbacks
+(no HTTP calls to /tweet or /status).
+
+Provider chain (X_WATCHER_PROVIDERS, default "fxtwitter,weir,getxapi"):
+  * fxtwitter - free, no key. Primary.
+  * weir      - optional, requires WEIR_API_KEY, throttled >= 300s.
+  * getxapi   - optional, requires TWITTER_API_KEYS, honours 429 cooldown.
+
+The watcher never crashes on upstream 404/429/500/timeouts.
+"""
+
+import asyncio
+import base64
+import inspect
+import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional
+
+import httpx
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+FXTWITTER_BASE_DEFAULT = "https://api.fxtwitter.com"
+WEIR_BASE_DEFAULT = "https://api.weirapp.io"
+GETXAPI_BASE_DEFAULT = "https://api.getxapi.com"
+OCR_SPACE_URL_DEFAULT = "https://api.ocr.space/parse/image"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+
+USER_AGENT = "ChowdeckWatcher/1.0"
+
+GEMINI_OCR_PROMPT = (
+    "Read the image and extract ONLY the Chowdeck promo/voucher code. "
+    "The code is a short uppercase alphanumeric token such as CHOW5K. "
+    "Reply with ONLY the code, nothing else. If no code is visible, reply NONE."
+)
+
+SEEN_TWEETS_FILE = "seen_tweets.json"
+DISPATCHED_CODES_FILE = "dispatched_codes.json"
+SEEN_TWEETS_CAP = 500
+DISPATCHED_CODE_TTL = 30 * 60  # 30 minutes
+FXTWITTER_FAIL_BACKOFF = 30.0  # seconds
+FXTWITTER_ESCALATE_AFTER = 5   # consecutive fails before backups
+FXTWITTER_DOWN_ALERT_AFTER = 15 * 60  # 15 minutes
+FXTWITTER_ALERT_EVERY = 60 * 60       # max once per hour
+POST_SUCCESS_DISPATCH_GUARD = 120.0   # optional guard for fresh posts
+OCR_SPACE_MAX_BYTES = 1024 * 1024     # 1 MB
+
+PROMO_KEYWORDS = {
+    "code", "codes", "promo", "promos", "voucher", "vouchers", "coupon",
+    "coupons", "claim", "redeem", "discount", "off", "free", "drop",
+    "giveaway", "deal", "deals", "chow", "chowdeck", "rush", "now",
+    "limited", "flash", "sale", "credit", "naira", "ngn",
+}
+
+# Stronger subset used to gate uppercase-only tokens (avoids all-caps
+# sentences like "AMAZING ... NOW" being mistaken for codes).
+STRONG_PROMO_KEYWORDS = {
+    "code", "codes", "promo", "promos", "voucher", "vouchers", "coupon",
+    "coupons", "claim", "redeem", "discount", "drop", "drops", "giveaway",
+    "chow", "chowdeck", "flash", "sale", "credit", "naira", "ngn",
+}
+
+STOPWORDS = {
+    "CHOWDECK", "TODAY", "ORDER", "DELIVERY", "FREE", "LUNCH", "ALL",
+    "ABUJA", "LAGOS", "GHANA", "ISMAIL", "MAY", "JUNE", "JULY", "TRUE",
+    "FALSE", "PROMO", "CODE", "CODES", "VOUCHER", "VOUCHERS", "PROMOS",
+    "ANSWER", "HELP", "START", "STOP", "YES", "NO", "PLANS", "SLIGHT",
+    "DROPS", "WILD", "SECONDS", "TOMORROW", "TONIGHT", "MAYBE", "LATER",
+    "SOON", "SAME", "TIME", "NEXT", "CHANGE", "FIRST", "LATEST", "NEW",
+    "POST", "HELLO", "HI", "HEY", "PLEASE", "THANKS", "THANK", "SORRY",
+    "WELCOME", "OKAY", "NICE", "GREAT", "COOL", "MORNING", "EVENING",
+    "NIGHT", "HAHA", "LOL", "CONGRATS", "CONGRATULATIONS", "USE", "GET",
+    "WITH", "FROM", "THIS", "THAT", "YOUR", "HAVE", "WILL", "JUST",
+    "WHAT", "WHEN", "WHERE", "WHICH", "THERE", "THEIR", "ABOUT", "AFTER",
+    "BEFORE", "BEEN", "BEING", "WERE", "WAS", "ARE", "THE", "AND", "FOR",
+    "YOU", "NOT", "BUT", "CAN", "HAS", "HAD", "OUR", "OUT", "WHO", "WHY",
+    "HOW", "ITS", "IT'S", "DON'T", "DOES", "DID", "MORE", "MOST", "ONLY",
+    "OVER", "INTO", "THAN", "THEN", "THEM", "THEY", "SOME", "SUCH", "VERY",
+    "TOO", "ALSO", "THANK", "GOOD", "BEST", "BIG", "ONE", "TWO", "OUT",
+    "RUN", "NOW", "OFF", "DAY", "DAYS", "WEEK", "WEEKEND", "FOOD", "EAT",
+    "MEAL", "MEALS", "DEAL", "DEALS", "CLAIM", "REDEEM", "DISCOUNT",
+    "LIMITED", "FLASH", "SALE", "CREDIT", "NGN", "NAIRA", "DROP", "DROPS",
+    "GIVEAWAY", "RUSH", "COUPON", "COUPONS", "CHOW", "TIMESTAMP",
+}
+
+# ---------------------------------------------------------------------------
+# Config (read at runtime so env can be changed in tests / reloads)
+# ---------------------------------------------------------------------------
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        raw = os.getenv(name, "").strip()
+        return float(raw) if raw else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_list(name: str, default: str = "") -> List[str]:
+    raw = os.getenv(name, default)
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def load_config() -> Dict[str, Any]:
+    return {
+        "enabled": _env_bool("ENABLE_X_WATCHER", False),
+        "providers": _env_list("X_WATCHER_PROVIDERS", "fxtwitter,weir,getxapi"),
+        "fxtwitter_check_media": _env_bool("FXTWITTER_CHECK_MEDIA", False),
+        "fxtwitter_base": os.getenv("FXTWITTER_API_BASE", FXTWITTER_BASE_DEFAULT).strip().rstrip("/"),
+        "weir_api_key": os.getenv("WEIR_API_KEY", "").strip(),
+        "weir_base": os.getenv("WEIR_API_BASE", WEIR_BASE_DEFAULT).strip().rstrip("/"),
+        "weir_min_interval": _env_float("WEIR_MIN_INTERVAL_SECONDS", 300.0),
+        "twitter_api_keys": _env_list("TWITTER_API_KEYS"),
+        "getxapi_base": os.getenv("GETXAPI_API_BASE", GETXAPI_BASE_DEFAULT).strip().rstrip("/"),
+        "target_user_names": _env_list("TARGET_USER_NAMES", "Oyinlola6464"),
+        "target_user_ids": _env_list("TARGET_USER_IDS", ""),
+        "poll_interval": _env_float("X_POLL_INTERVAL_SECONDS", 20.0),
+        "offpeak_interval": _env_float("X_OFFPEAK_POLL_INTERVAL_SECONDS", 90.0),
+        "peak_hours_wat": os.getenv("X_PEAK_HOURS_WAT", "9-23").strip() or "9-23",
+        "gemini_api_key": os.getenv("GEMINI_API_KEY", "").strip(),
+        "gemini_ocr_model": os.getenv("GEMINI_OCR_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
+        "ocr_space_api_key": os.getenv("OCR_SPACE_API_KEY", "").strip(),
+        "ocr_space_url": os.getenv("OCR_SPACE_URL", OCR_SPACE_URL_DEFAULT).strip(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Peak / off-peak scheduling (WAT = UTC+1, no DST)
+# ---------------------------------------------------------------------------
+def wat_hour(now_utc_ts: Optional[float] = None) -> int:
+    now = datetime.fromtimestamp(now_utc_ts if now_utc_ts is not None else time.time(), tz=timezone.utc)
+    return (now + timedelta(hours=1)).hour
+
+
+def is_peak_wat(now_utc_ts: Optional[float] = None, peak_hours: str = "9-23") -> bool:
+    try:
+        start_s, end_s = peak_hours.split("-", 1)
+        start, end = int(start_s), int(end_s)
+    except Exception:
+        start, end = 9, 23
+    hour = wat_hour(now_utc_ts)
+    if start == end:
+        return True
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
+
+
+def poll_interval_for(cfg: Dict[str, Any], now_utc_ts: Optional[float] = None) -> float:
+    if is_peak_wat(now_utc_ts, cfg.get("peak_hours_wat", "9-23")):
+        return max(5.0, float(cfg.get("poll_interval", 20.0)))
+    return max(10.0, float(cfg.get("offpeak_interval", 90.0)))
+
+
+# ---------------------------------------------------------------------------
+# Strict code extraction (no whole-tweet fallback)
+# ---------------------------------------------------------------------------
+_URL_RE = re.compile(r"https?://\S+|www\.\S+|\bt\.co/\S+", re.IGNORECASE)
+_HANDLE_RE = re.compile(r"(?<!\w)@[A-Za-z0-9_]{1,20}")
+_HASHTAG_RE = re.compile(r"(?<!\w)#[A-Za-z0-9_]+")
+_CLOCK_RE = re.compile(
+    r"\b\d{1,2}[:.]\d{2}(?:[:.]\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)?\b", re.IGNORECASE
+)
+_AMOUNT_RE = re.compile(
+    r"(?:[₦$€£]|\bngn\b|\bnaira\b|\bN(?=\d))\s?\d[\d,]*(?:\.\d+)?\s?(?:k|m)?\b"
+    r"|\b\d[\d,]*(?:\.\d+)?\s?(?:k|m)?\s*(?:off|discount|naira|ngn|%)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_noise(text: str) -> str:
+    """Strip URLs, @handles, #hashtags, timestamps and money amounts."""
+    cleaned = str(text or "")
+    cleaned = _URL_RE.sub(" ", cleaned)
+    cleaned = _HANDLE_RE.sub(" ", cleaned)
+    cleaned = _HASHTAG_RE.sub(" ", cleaned)
+    cleaned = _CLOCK_RE.sub(" ", cleaned)
+    cleaned = _AMOUNT_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def _is_token_promo(tok: str) -> bool:
+    return tok.strip().lower() in PROMO_KEYWORDS
+
+
+def extract_codes_from_text(text: str) -> List[str]:
+    """Return strict promo-code candidates from tweet/OCR text.
+
+    Rules:
+      * URLs, @handles, #hashtags, timestamps and amounts are stripped first.
+      * Pure-digit tokens and STOPWORDS are rejected.
+      * Mixed alphanumeric tokens (letters + digits, 4-18 chars) are always eligible.
+      * Uppercase 5-18 char alphabetic tokens are eligible when near a promo
+        keyword or when the tweet is very short (<= 3 tokens).
+      * Mixed-case tokens are eligible only near a promo keyword.
+      * Tokens are scored so the most code-like candidates come first.
+    """
+    cleaned = strip_noise(text)
+    tokens = re.findall(r"[A-Za-z0-9]+", cleaned)
+    if not tokens:
+        return []
+    promo_idx = {i for i, t in enumerate(tokens) if _is_token_promo(t)}
+    strong_idx = {i for i, t in enumerate(tokens) if t.strip().lower() in STRONG_PROMO_KEYWORDS}
+    has_promo = bool(promo_idx)
+
+    def near_promo(i: int) -> bool:
+        return any(abs(i - j) <= 3 for j in promo_idx)
+
+    def near_strong_promo(i: int) -> bool:
+        return any(abs(i - j) <= 3 for j in strong_idx)
+
+    scored: List[tuple] = []
+    seen = set()
+    for i, raw in enumerate(tokens):
+        code = raw.upper()
+        if not (4 <= len(code) <= 24):
+            continue
+        if code in STOPWORDS or code.startswith("INVITE"):
+            continue
+        if code.isdigit():
+            continue
+        if not any(c.isalpha() for c in code):
+            continue
+        has_digit = any(c.isdigit() for c in code)
+        mixed_alnum = has_digit and len(code) <= 18
+        is_upper = raw == raw.upper() and raw != raw.lower()
+        is_mixed_case = raw != raw.upper() and raw != raw.lower()
+        near = near_promo(i)
+
+        eligible = False
+        score = 0
+        if mixed_alnum:
+            eligible = True
+            score += 40
+            if len(code) > 18:
+                eligible = False
+        elif is_upper and 5 <= len(code) <= 18:
+            if near_strong_promo(i) or len(tokens) <= 3:
+                eligible = True
+                score += 30
+        elif is_mixed_case and near:
+            eligible = True
+            score += 20
+
+        if not eligible:
+            continue
+        if near:
+            score += 25
+        if has_promo:
+            score += 10
+        if 5 <= len(code) <= 12:
+            score += 5
+        if code in seen:
+            continue
+        seen.add(code)
+        scored.append((score, i, code))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [code for _, _, code in scored]
+
+
+# ---------------------------------------------------------------------------
+# Media extraction helpers
+# ---------------------------------------------------------------------------
+_IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp|gif|bmp)(?:\?|$)", re.IGNORECASE)
+
+
+def _media_item_url(item: Any) -> Optional[str]:
+    if isinstance(item, str):
+        return item if item.startswith("http") else None
+    if not isinstance(item, dict):
+        return None
+    for key in ("url", "media_url_https", "media_url", "previewUrl", "preview_url",
+                "thumbnailUrl", "thumbnail_url", "src"):
+        val = item.get(key)
+        if isinstance(val, str) and val.startswith("http"):
+            return val
+    # some providers nest variants/sizes
+    for key in ("variants", "sizes", "urls"):
+        sub = item.get(key)
+        if isinstance(sub, list):
+            for sub_item in sub:
+                url = _media_item_url(sub_item)
+                if url:
+                    return url
+        elif isinstance(sub, dict):
+            for sub_item in sub.values():
+                url = _media_item_url(sub_item)
+                if url:
+                    return url
+    return None
+
+
+def _collect_photos_from_media(media: Any, out: List[str]) -> None:
+    if not media:
+        return
+    items: List[Any] = []
+    if isinstance(media, list):
+        items = media
+    elif isinstance(media, dict):
+        # fxtwitter v2: {"photos": [...], "all": [...], "videos": [...]}
+        for key in ("photos", "all", "images"):
+            val = media.get(key)
+            if isinstance(val, list):
+                items.extend(val)
+        if not items:
+            url = _media_item_url(media)
+            if url:
+                out.append(url)
+    for item in items:
+        if not isinstance(item, dict):
+            url = _media_item_url(item)
+            if url:
+                out.append(url)
+            continue
+        typ = str(item.get("type") or "").lower()
+        if typ in ("video", "animated_gif"):
+            continue
+        url = _media_item_url(item)
+        if url and (typ in ("photo", "image", "") or _IMAGE_EXT_RE.search(url)):
+            out.append(url)
+
+
+def extract_photo_urls(raw_tweet: Any) -> List[str]:
+    """Extract photo URLs from fxtwitter/weir/getxapi tweet payloads.
+
+    Looks at media.photos, media.all, media, quote.media, quotedPost.media
+    and quoted_tweet.media. Returns de-duplicated URLs (max 4).
+    """
+    photos: List[str] = []
+
+    def visit(obj: Any, depth: int = 0) -> None:
+        if not isinstance(obj, dict) or depth > 4:
+            return
+        media = obj.get("media")
+        _collect_photos_from_media(media, photos)
+        for key in ("quote", "quotedPost", "quoted_tweet", "quoted"):
+            sub = obj.get(key)
+            if isinstance(sub, dict):
+                _collect_photos_from_media(sub.get("media"), photos)
+                visit(sub, depth + 1)
+        ext = obj.get("extended_entities")
+        if isinstance(ext, dict):
+            _collect_photos_from_media(ext.get("media"), photos)
+
+    if isinstance(raw_tweet, dict):
+        visit(raw_tweet)
+        # fxtwitter v1: media lives at tweet.media; v2 same shape
+        if isinstance(raw_tweet.get("tweet"), dict):
+            visit(raw_tweet["tweet"])
+    deduped: List[str] = []
+    for url in photos:
+        if url not in deduped:
+            deduped.append(url)
+    return deduped[:4]
+
+
+# ---------------------------------------------------------------------------
+# Tweet normalisation
+# ---------------------------------------------------------------------------
+def normalize_fxtwitter(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Normalise one fxtwitter /2 status result (or v1 tweet object)."""
+    if not isinstance(raw, dict):
+        return None
+    if isinstance(raw.get("tweet"), dict) and not raw.get("id"):
+        raw = raw["tweet"]
+    tid = raw.get("id")
+    if not tid:
+        return None
+    author = raw.get("author") if isinstance(raw.get("author"), dict) else {}
+    replying_to = raw.get("replying_to")
+    is_reply = bool(replying_to)
+    if isinstance(replying_to, dict):
+        is_reply = bool(replying_to.get("status") or replying_to.get("screen_name"))
+    created = raw.get("created_timestamp")
+    try:
+        created_ts = float(created) if created is not None else 0.0
+    except (TypeError, ValueError):
+        created_ts = 0.0
+    return {
+        "id": str(tid),
+        "text": str(raw.get("text") or ""),
+        "author": str(author.get("screen_name") or ""),
+        "created_ts": created_ts,
+        "is_reply": is_reply,
+        "is_repost": bool(raw.get("reposted_by")),
+        "photos": extract_photo_urls(raw),
+        "raw": raw,
+    }
+
+
+def normalize_weir(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Normalise one Weir /v1/x/users/{user}/... post object."""
+    if not isinstance(raw, dict):
+        return None
+    tid = raw.get("id")
+    if not tid:
+        return None
+    author = raw.get("author") if isinstance(raw.get("author"), dict) else {}
+    created = raw.get("createdAt")
+    created_ts = 0.0
+    if isinstance(created, (int, float)):
+        created_ts = float(created)
+    elif isinstance(created, str) and created:
+        try:
+            parsed = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            created_ts = parsed.timestamp()
+        except Exception:
+            created_ts = 0.0
+    text = str(raw.get("text") or "")
+    retweeted = raw.get("retweetedPost")
+    if isinstance(retweeted, dict):
+        if not text:
+            text = str(retweeted.get("text") or "")
+        if not raw.get("media") and retweeted.get("media"):
+            raw = dict(raw)
+            raw["media"] = retweeted.get("media")
+    is_reply = bool(raw.get("isReply") or raw.get("inReplyToId") or raw.get("replyingTo"))
+    return {
+        "id": str(tid),
+        "text": text,
+        "author": str(author.get("username") or author.get("screen_name") or ""),
+        "created_ts": created_ts,
+        "is_reply": is_reply,
+        "is_repost": bool(retweeted),
+        "photos": extract_photo_urls(raw),
+        "raw": raw,
+    }
+
+
+def normalize_getxapi(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Normalise one GetXAPI /twitter/user/tweets_and_replies tweet."""
+    if not isinstance(raw, dict):
+        return None
+    tid = raw.get("id")
+    if not tid:
+        return None
+    author = raw.get("author") if isinstance(raw.get("author"), dict) else {}
+    created = raw.get("createdAt")
+    created_ts = 0.0
+    if isinstance(created, (int, float)):
+        created_ts = float(created)
+    elif isinstance(created, str) and created:
+        for fmt in ("%a %b %d %H:%M:%S %z %Y",):
+            try:
+                created_ts = datetime.strptime(created, fmt).timestamp()
+                break
+            except Exception:
+                continue
+        if created_ts == 0.0:
+            try:
+                created_ts = datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
+            except Exception:
+                created_ts = 0.0
+    is_reply = bool(raw.get("isReply") or raw.get("inReplyToId") or raw.get("in_reply_to_status_id_str"))
+    return {
+        "id": str(tid),
+        "text": str(raw.get("text") or ""),
+        "author": str(author.get("userName") or author.get("username") or author.get("screen_name") or ""),
+        "created_ts": created_ts,
+        "is_reply": is_reply,
+        "is_repost": bool(raw.get("retweeted_tweet") or raw.get("retweeted")),
+        "photos": extract_photo_urls(raw),
+        "raw": raw,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Image download + OCR fallback (Gemini Vision -> OCR.space)
+# ---------------------------------------------------------------------------
+def guess_image_mime(data: bytes, url: str = "", content_type: str = "") -> str:
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct.startswith("image/"):
+        return ct
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:2] == b"BM":
+        return "image/bmp"
+    low = (url or "").lower()
+    if ".png" in low:
+        return "image/png"
+    if ".webp" in low:
+        return "image/webp"
+    return "image/jpeg"
+
+
+async def download_image(client: httpx.AsyncClient, url: str) -> Optional[tuple]:
+    try:
+        res = await client.get(url, headers={"User-Agent": USER_AGENT}, follow_redirects=True)
+        if res.status_code != 200 or not res.content:
+            return None
+        return res.content, guess_image_mime(res.content, url, res.headers.get("content-type", ""))
+    except Exception:
+        return None
+
+
+async def gemini_ocr_image(
+    client: httpx.AsyncClient,
+    image_bytes: bytes,
+    mime: str,
+    api_key: str,
+    model: str,
+) -> str:
+    """Tier 1: Gemini Vision REST. No temperature/top_p/top_k set."""
+    if not api_key:
+        return ""
+    url = f"{GEMINI_API_BASE}/{model}:generateContent"
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": GEMINI_OCR_PROMPT},
+                    {"inline_data": {"mime_type": mime, "data": b64}},
+                ]
+            }
+        ]
+    }
+    try:
+        res = await client.post(url, params={"key": api_key}, json=payload)
+        if res.status_code != 200:
+            return ""
+        data = res.json()
+        parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+        return "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+    except Exception:
+        return ""
+
+
+async def ocr_space_image(
+    client: httpx.AsyncClient,
+    image_bytes: bytes,
+    mime: str,
+    api_key: str,
+    url: str = OCR_SPACE_URL_DEFAULT,
+) -> str:
+    """Tier 2: OCR.space. Skips images larger than 1 MB."""
+    if not api_key or len(image_bytes) > OCR_SPACE_MAX_BYTES:
+        return ""
+    try:
+        ext = "png" if "png" in mime else "jpg"
+        files = {"file": (f"image.{ext}", image_bytes, mime)}
+        data = {"apikey": api_key, "language": "eng", "isOverlayRequired": False}
+        res = await client.post(url, files=files, data=data)
+        if res.status_code != 200:
+            return ""
+        body = res.json()
+        if body.get("IsErroredOnProcessing"):
+            return ""
+        parsed = body.get("ParsedResults") or []
+        if parsed and isinstance(parsed[0], dict):
+            return str(parsed[0].get("ParsedText") or "")
+    except Exception:
+        return ""
+    return ""
+
+
+async def ocr_codes_from_photos(
+    client: httpx.AsyncClient, cfg: Dict[str, Any], photos: List[str]
+) -> tuple:
+    """Try OCR on tweet photos. Returns (codes, image_url_used)."""
+    used_url: Optional[str] = None
+    for url in (photos or [])[:2]:
+        downloaded = await download_image(client, url)
+        if not downloaded:
+            continue
+        image_bytes, mime = downloaded
+        if used_url is None:
+            used_url = url
+        # Tier 1: Gemini Vision REST
+        if cfg.get("gemini_api_key"):
+            text = await gemini_ocr_image(
+                client, image_bytes, mime,
+                cfg["gemini_api_key"], cfg.get("gemini_ocr_model", "gemini-3.5-flash-lite"),
+            )
+            codes = extract_codes_from_text(text)
+            if codes:
+                return codes, url
+        # Tier 2: OCR.space
+        if cfg.get("ocr_space_api_key") and len(image_bytes) <= OCR_SPACE_MAX_BYTES:
+            text = await ocr_space_image(
+                client, image_bytes, mime,
+                cfg["ocr_space_api_key"], cfg.get("ocr_space_url", OCR_SPACE_URL_DEFAULT),
+            )
+            codes = extract_codes_from_text(text)
+            if codes:
+                return codes, url
+    return [], used_url
+
+
+# ---------------------------------------------------------------------------
+# Provider fetchers. Each returns (tweets: list, error: Optional[str]).
+# ---------------------------------------------------------------------------
+async def fetch_fxtwitter(
+    client: httpx.AsyncClient, cfg: Dict[str, Any], handle: str, media: bool = False
+) -> tuple:
+    base = cfg.get("fxtwitter_base", FXTWITTER_BASE_DEFAULT)
+    endpoint = "media" if media else "statuses"
+    url = f"{base}/2/profile/{handle}/{endpoint}"
+    params = {"count": 20}
+    if not media:
+        params["with_replies"] = 1
+    try:
+        res = await client.get(url, params=params, headers={"User-Agent": USER_AGENT})
+    except Exception as e:
+        return [], f"fxtwitter request error: {e}"
+    if res.status_code != 200:
+        return [], f"fxtwitter http {res.status_code}"
+    try:
+        data = res.json()
+    except Exception:
+        return [], "fxtwitter invalid json"
+    if not isinstance(data, dict):
+        return [], "fxtwitter unexpected payload"
+    results = data.get("results")
+    if not isinstance(results, list):
+        return [], None
+    tweets = []
+    for item in results:
+        norm = normalize_fxtwitter(item)
+        if not norm or norm["is_reply"]:
+            continue
+        norm["source"] = "fxtwitter"
+        tweets.append(norm)
+    return tweets, None
+
+
+async def fetch_weir(
+    client: httpx.AsyncClient, cfg: Dict[str, Any], handle: str, media: bool = False
+) -> tuple:
+    api_key = cfg.get("weir_api_key", "")
+    if not api_key:
+        return [], "weir key missing"
+    base = cfg.get("weir_base", WEIR_BASE_DEFAULT)
+    endpoint = "media" if media else "replies"
+    url = f"{base}/v1/x/users/{handle}/{endpoint}"
+    try:
+        res = await client.get(
+            url, params={"limit": 20},
+            headers={"User-Agent": USER_AGENT, "Authorization": f"Bearer {api_key}"},
+        )
+    except Exception as e:
+        return [], f"weir request error: {e}"
+    if res.status_code != 200:
+        return [], f"weir http {res.status_code}"
+    try:
+        data = res.json()
+    except Exception:
+        return [], "weir invalid json"
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return [], None
+    tweets = []
+    for item in rows:
+        norm = normalize_weir(item)
+        if not norm or norm["is_reply"]:
+            continue
+        norm["source"] = "weir"
+        tweets.append(norm)
+    return tweets, None
+
+
+async def fetch_getxapi(
+    client: httpx.AsyncClient, cfg: Dict[str, Any], handle: str, api_key: str, media: bool = False
+) -> tuple:
+    if not api_key:
+        return [], "getxapi key missing"
+    base = cfg.get("getxapi_base", GETXAPI_BASE_DEFAULT)
+    endpoint = "media" if media else "tweets_and_replies"
+    url = f"{base}/twitter/user/{endpoint}"
+    try:
+        res = await client.get(
+            url, params={"userName": handle},
+            headers={"User-Agent": USER_AGENT, "Authorization": f"Bearer {api_key}"},
+        )
+    except Exception as e:
+        return [], f"getxapi request error: {e}"
+    if res.status_code != 200:
+        return [], f"getxapi http {res.status_code}"
+    try:
+        data = res.json()
+    except Exception:
+        return [], "getxapi invalid json"
+    rows = None
+    if isinstance(data, dict):
+        rows = data.get("tweets") if isinstance(data.get("tweets"), list) else data.get("media")
+    if not isinstance(rows, list):
+        return [], None
+    tweets = []
+    for item in rows:
+        norm = normalize_getxapi(item)
+        if not norm or norm["is_reply"]:
+            continue
+        norm["source"] = "getxapi"
+        tweets.append(norm)
+    return tweets, None
+
+
+# ---------------------------------------------------------------------------
+# Watcher engine
+# ---------------------------------------------------------------------------
+SUPPORTED_PROVIDERS = ("fxtwitter", "weir", "getxapi")
+
+
+class XWatcher:
+    """Polling engine for target X accounts with in-process dispatch callbacks.
+
+    Injected callables keep this module isolated from bot.py:
+      * on_code_detected(code, source, tweet_id, tweet_text, image_url=None)
+      * load_json(path) / save_json(path, data)  (Neon write-through storage)
+      * is_active() -> bool  (bot's global pause state, read in-process)
+      * alert_admin(text) -> awaitable/None  (optional admin DM alert)
+    """
+
+    def __init__(
+        self,
+        *,
+        on_code_detected: Callable,
+        load_json: Callable,
+        save_json: Callable,
+        seen_file: str,
+        dispatched_file: str,
+        is_active: Optional[Callable[[], bool]] = None,
+        alert_admin: Optional[Callable] = None,
+        logger: Optional[Callable[[str], None]] = None,
+        cfg: Optional[Dict[str, Any]] = None,
+    ):
+        self.on_code_detected = on_code_detected
+        self.load_json = load_json
+        self.save_json = save_json
+        self.seen_file = seen_file
+        self.dispatched_file = dispatched_file
+        self.is_active = is_active or (lambda: True)
+        self.alert_admin = alert_admin
+        self.logger = logger or (lambda msg: print(msg, flush=True))
+        self.cfg = cfg or load_config()
+        self.client: Optional[httpx.AsyncClient] = None
+
+        self._seen_ids: List[str] = []
+        self._seen_set = set()
+        self._seen_initialized = False
+        self._dispatched: Dict[str, float] = {}
+        self._primary_fails = 0
+        self._fx_down_since: Optional[float] = None
+        self._fx_last_alert = 0.0
+        self._weir_last = 0.0
+        self._gx_key_idx = 0
+        self._gx_cooldown_until = 0.0
+        self._load_state()
+
+    # -- state -------------------------------------------------------------
+    def log(self, msg: str) -> None:
+        try:
+            self.logger(msg)
+        except Exception:
+            pass
+
+    def _load_state(self) -> None:
+        seen = self.load_json(self.seen_file) or {}
+        ids = seen.get("ids") if isinstance(seen, dict) else []
+        if not isinstance(ids, list):
+            ids = []
+        self._seen_ids = [str(x) for x in ids if x][-SEEN_TWEETS_CAP:]
+        self._seen_set = set(self._seen_ids)
+        self._seen_initialized = bool(seen.get("initialized")) if isinstance(seen, dict) else False
+        if self._seen_ids:
+            self._seen_initialized = True
+
+        disp = self.load_json(self.dispatched_file) or {}
+        codes = disp.get("codes") if isinstance(disp, dict) else {}
+        if not isinstance(codes, dict):
+            codes = {}
+        now = time.time()
+        self._dispatched = {
+            str(k): float(v)
+            for k, v in codes.items()
+            if isinstance(v, (int, float)) and now - float(v) <= DISPATCHED_CODE_TTL
+        }
+
+    def _record_seen(self, new_ids: List[str]) -> None:
+        for tid in new_ids:
+            tid = str(tid or "")
+            if not tid or tid in self._seen_set:
+                continue
+            self._seen_ids.append(tid)
+            self._seen_set.add(tid)
+        if len(self._seen_ids) > SEEN_TWEETS_CAP:
+            self._seen_ids = self._seen_ids[-SEEN_TWEETS_CAP:]
+            self._seen_set = set(self._seen_ids)
+        self.save_json(self.seen_file, {
+            "ids": self._seen_ids,
+            "initialized": True,
+            "updated_at": time.time(),
+        })
+
+    def _should_dispatch(self, code: str) -> bool:
+        now = time.time()
+        pruned = {
+            c: ts for c, ts in self._dispatched.items()
+            if now - ts <= DISPATCHED_CODE_TTL
+        }
+        self._dispatched = pruned
+        if code in pruned:
+            return False
+        pruned[code] = now
+        self.save_json(self.dispatched_file, {
+            "codes": pruned,
+            "updated_at": now,
+        })
+        return True
+
+    # -- targets -----------------------------------------------------------
+    def _handles_for(self, provider: str) -> List[str]:
+        names = [h.strip().lstrip("@") for h in (self.cfg.get("target_user_names") or []) if h and h.strip()]
+        ids = [str(i).strip() for i in (self.cfg.get("target_user_ids") or []) if str(i).strip()]
+        handles: List[str] = []
+        for name in names:
+            handles.append(name)
+        for uid in ids:
+            bare = uid[3:] if uid.lower().startswith("id:") else uid
+            if not bare.isdigit():
+                continue
+            if provider == "fxtwitter":
+                handles.append(f"id:{bare}")
+            else:
+                handles.append(bare)
+        # De-duplicate case-insensitively while preserving order
+        out: List[str] = []
+        seen = set()
+        for h in handles:
+            key = h.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(h)
+        return out
+
+    # -- providers ---------------------------------------------------------
+    async def _poll_fxtwitter(self, tweets_out: List[Dict[str, Any]], cycle: int) -> bool:
+        handles = self._handles_for("fxtwitter")
+        if not handles:
+            return False
+        any_ok = False
+        for handle in handles:
+            res, err = await fetch_fxtwitter(self.client, self.cfg, handle, media=False)
+            if err:
+                self.log(f"[x-watcher] fxtwitter {handle}: {err}")
+                continue
+            any_ok = True
+            tweets_out.extend(res)
+            check_media = bool(self.cfg.get("fxtwitter_check_media")) or (cycle % 2 == 0)
+            if check_media:
+                mres, merr = await fetch_fxtwitter(self.client, self.cfg, handle, media=True)
+                if merr:
+                    self.log(f"[x-watcher] fxtwitter media {handle}: {merr}")
+                else:
+                    tweets_out.extend(mres)
+        return any_ok
+
+    async def _update_fxtwitter_health(self, ok: bool) -> None:
+        now = time.time()
+        if ok:
+            self._fx_down_since = None
+            return
+        if self._fx_down_since is None:
+            self._fx_down_since = now
+            return
+        if (
+            now - self._fx_down_since >= FXTWITTER_DOWN_ALERT_AFTER
+            and now - self._fx_last_alert >= FXTWITTER_ALERT_EVERY
+        ):
+            self._fx_last_alert = now
+            if self.alert_admin:
+                mins = int((now - self._fx_down_since) // 60)
+                msg = (
+                    f"⚠️ *FxTwitter watcher*: upstream has been down for `{mins}` min. "
+                    "Backup providers will be used."
+                )
+                try:
+                    res = self.alert_admin(msg)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception as e:
+                    self.log(f"[x-watcher] admin alert error: {e}")
+
+    async def _poll_weir(self, tweets_out: List[Dict[str, Any]]) -> bool:
+        if not self.cfg.get("weir_api_key"):
+            return False
+        min_interval = max(300.0, float(self.cfg.get("weir_min_interval", 300.0)))
+        now = time.time()
+        if now - self._weir_last < min_interval:
+            return False
+        self._weir_last = now
+        handles = self._handles_for("weir")
+        if not handles:
+            return False
+        any_ok = False
+        for handle in handles:
+            res, err = await fetch_weir(self.client, self.cfg, handle)
+            if err:
+                self.log(f"[x-watcher] weir {handle}: {err}")
+                continue
+            any_ok = True
+            tweets_out.extend(res)
+        return any_ok
+
+    async def _poll_getxapi(self, tweets_out: List[Dict[str, Any]]) -> bool:
+        keys = self.cfg.get("twitter_api_keys") or []
+        if not keys:
+            return False
+        if time.time() < self._gx_cooldown_until:
+            return False
+        handles = self._handles_for("getxapi")
+        if not handles:
+            return False
+        any_ok = False
+        for handle in handles:
+            key = keys[self._gx_key_idx % len(keys)]
+            self._gx_key_idx += 1
+            res, err = await fetch_getxapi(self.client, self.cfg, handle, key)
+            if err:
+                self.log(f"[x-watcher] getxapi {handle}: {err}")
+                if "429" in err:
+                    self._gx_cooldown_until = time.time() + 60.0
+                    break
+                continue
+            any_ok = True
+            tweets_out.extend(res)
+        return any_ok
+
+    # -- dispatch ----------------------------------------------------------
+    async def _dispatch_tweet(self, tweet: Dict[str, Any]) -> None:
+        text = str(tweet.get("text") or "")
+        photos = tweet.get("photos") or []
+        image_url = photos[0] if photos else None
+        codes = extract_codes_from_text(text)
+        if not codes and photos:
+            ocr_codes, used_url = await ocr_codes_from_photos(self.client, self.cfg, photos)
+            if used_url:
+                image_url = used_url
+            codes = ocr_codes
+        if not codes:
+            return
+        if not self.is_active():
+            self.log(f"[x-watcher] bot paused; skipping dispatch for {tweet.get('id')}")
+            return
+        for code in codes:
+            if not self._should_dispatch(code):
+                continue
+            try:
+                res = self.on_code_detected(
+                    code,
+                    tweet.get("source") or "x",
+                    str(tweet.get("id") or ""),
+                    text,
+                    image_url,
+                )
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as e:
+                self.log(f"[x-watcher] on_code_detected error for {code}: {e}")
+
+    async def handle_new_tweets(self, tweets: List[Dict[str, Any]]) -> None:
+        ordered = sorted(
+            tweets or [],
+            key=lambda t: (
+                float(t.get("created_ts") or 0.0),
+                int(t["id"]) if str(t.get("id") or "").isdigit() else 0,
+            ),
+        )
+        page_ids: List[str] = []
+        page_seen = set()
+        for t in ordered:
+            tid = str(t.get("id") or "")
+            if not tid or tid in page_seen:
+                continue
+            if t.get("is_reply"):
+                continue
+            page_seen.add(tid)
+            page_ids.append(tid)
+
+        if not self._seen_initialized:
+            # First baseline: mark everything seen without firing old codes.
+            self._record_seen(page_ids)
+            self._seen_initialized = True
+            return
+
+        for tid in page_ids:
+            if tid in self._seen_set:
+                continue
+            self._record_seen([tid])
+            tweet = next((t for t in ordered if str(t.get("id") or "") == tid), None)
+            if not tweet:
+                continue
+            try:
+                await self._dispatch_tweet(tweet)
+            except Exception as e:
+                self.log(f"[x-watcher] dispatch error for {tid}: {e}")
+
+    # -- main loop ---------------------------------------------------------
+    async def poll_once(self, cycle: int = 1) -> Optional[float]:
+        providers = [p for p in (self.cfg.get("providers") or []) if p in SUPPORTED_PROVIDERS]
+        if not providers:
+            providers = ["fxtwitter"]
+        primary = providers[0]
+        tweets: List[Dict[str, Any]] = []
+        ok = False
+
+        if primary == "fxtwitter":
+            ok = await self._poll_fxtwitter(tweets, cycle)
+            await self._update_fxtwitter_health(ok)
+        elif primary == "weir":
+            ok = await self._poll_weir(tweets)
+        elif primary == "getxapi":
+            ok = await self._poll_getxapi(tweets)
+
+        if ok:
+            self._primary_fails = 0
+        else:
+            self._primary_fails += 1
+            interval = poll_interval_for(self.cfg)
+            if self._primary_fails < FXTWITTER_ESCALATE_AFTER:
+                return max(FXTWITTER_FAIL_BACKOFF, interval) if primary == "fxtwitter" else interval
+            # Escalate to backups only after 5 consecutive primary failures.
+            for backup in providers[1:]:
+                if backup == "weir":
+                    bok = await self._poll_weir(tweets)
+                elif backup == "getxapi":
+                    bok = await self._poll_getxapi(tweets)
+                else:
+                    continue
+                if bok:
+                    ok = True
+                    break
+
+        if ok:
+            dedup: Dict[str, Dict[str, Any]] = {}
+            for t in tweets:
+                tid = str(t.get("id") or "")
+                if tid and tid not in dedup:
+                    dedup[tid] = t
+            await self.handle_new_tweets(list(dedup.values()))
+        return None
+
+    async def close(self) -> None:
+        if self.client is not None:
+            try:
+                await self.client.aclose()
+            finally:
+                self.client = None
+
+    async def run(self) -> None:
+        cfg = self.cfg
+        if not cfg.get("enabled"):
+            self.log("[x-watcher] disabled (ENABLE_X_WATCHER=false)")
+            return
+        self.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(20.0, connect=10.0),
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        )
+        self.log(
+            f"[x-watcher] started providers={','.join(cfg.get('providers') or [])} "
+            f"targets={','.join(self._handles_for('fxtwitter'))}"
+        )
+        cycle = 0
+        try:
+            while True:
+                cycle += 1
+                wait_override = None
+                try:
+                    wait_override = await self.poll_once(cycle)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    self.log(f"[x-watcher] poll loop error: {e}")
+                sleep_for = wait_override if wait_override is not None else poll_interval_for(cfg)
+                await asyncio.sleep(max(1.0, float(sleep_for)))
+        finally:
+            await self.close()
+
+
+async def run_x_watcher(**kwargs) -> None:
+    """Convenience entrypoint: instantiate and run the watcher."""
+    watcher = XWatcher(**kwargs)
+    await watcher.run()
