@@ -8,6 +8,7 @@ _CHOW_MOBILE_HEADERS = {
 
 _REFRESH_SIGNED_OUT_COOLDOWN = 3600.0  # 1 hour
 _refresh_signed_out_until = {}
+_last_health_results = {}
 
 
 
@@ -40,12 +41,45 @@ def mask_phone(phone):
 
 def human_seconds(secs):
     try:
-        s = int(secs)
-        h = s // 3600
-        m = (s % 3600) // 60
+        s = max(0, int(secs))
+        d, rem = divmod(s, 86400)
+        h, rem = divmod(rem, 3600)
+        m = rem // 60
+        if d > 0:
+            return f"{d}d {h}h"
         return f"{h}h {m}m" if h > 0 else f"{m}m"
     except Exception:
         return "soon"
+
+def _wat_tz():
+    from datetime import timezone, timedelta
+    return timezone(timedelta(hours=1))
+
+def format_wat_datetime(ts):
+    try:
+        from datetime import datetime
+        return datetime.fromtimestamp(float(ts), _wat_tz()).strftime("%b %d, %Y %-I:%M %p WAT")
+    except Exception:
+        try:
+            from datetime import datetime
+            return datetime.fromtimestamp(float(ts), _wat_tz()).strftime("%b %d, %Y %I:%M %p WAT")
+        except Exception:
+            return "unknown"
+
+def extract_name_from_data(data):
+    if not isinstance(data, dict):
+        return None
+    user = data.get("user") if isinstance(data.get("user"), dict) else {}
+    for src in (data, user):
+        for key in ("full_name", "name", "display_name", "username", "first_name"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        first = src.get("first_name") or src.get("firstName")
+        last = src.get("last_name") or src.get("lastName")
+        if first or last:
+            return " ".join(x for x in (str(first or "").strip(), str(last or "").strip()) if x)
+    return None
 
 def token_seconds_left(token):
     if not token or str(token).count(".") != 2:
@@ -553,9 +587,17 @@ _DIAL_BY_ISO["CA"] = "1"
 
 HEALTH_PROBE_PATHS = [
     p.strip() for p in os.getenv(
-        "HEALTH_PROBE_PATH", "/customer/profile,/customer,/customer/me,/profile"
+        "HEALTH_PROBE_PATH", "/customer/profile"
+    ).split(",") if p.strip() and p.strip() != "/profile"
+] or ["/customer/profile"]
+VOUCHER_PROBE_PATHS = [
+    p.strip() for p in os.getenv(
+        "VOUCHER_PROBE_PATH", "/customer/promo-code,/customer/discount"
     ).split(",") if p.strip()
 ]
+VOUCHERS_LIVE_VERIFIED = os.getenv("VOUCHERS_LIVE_VERIFIED", "").strip().lower() in (
+    "1", "true", "yes", "on"
+)
 HEALTH_PROBE_CONCURRENCY = max(1, min(8, int(os.getenv("HEALTH_PROBE_CONCURRENCY", "3"))))
 HEALTH_PROBE_STAGGER = max(0.0, float(os.getenv("HEALTH_PROBE_STAGGER", "0.2")))
 LOGIN_ENABLED = os.getenv("LOGIN_ENABLED", "true").strip().lower() in (
@@ -1717,50 +1759,35 @@ async def _probe_path(path, token, cookies=None):
     return {"path": path, "status": res.status_code, "body": _safe_json(res), "err": ""}
 
 async def chow_profile(token, cookies=None):
+    """Probe /customer/profile only; never overwrite a real response with /profile 404."""
     if not token:
         return None, None, {}, "no token stored"
     paths = list(HEALTH_PROBE_PATHS) or ["/customer/profile"]
-    sem = asyncio.Semaphore(HEALTH_PROBE_CONCURRENCY)
-    tasks, winner = [], None
-
-    async def run(path):
-        async with sem:
-            return await _probe_path(path, token, cookies)
-
-    for idx, path in enumerate(paths):
-        tasks.append(asyncio.create_task(run(path)))
-        if idx < len(paths) - 1 and HEALTH_PROBE_STAGGER:
-            await asyncio.sleep(HEALTH_PROBE_STAGGER)
-        for task in tasks:
-            if task.done() and _probe_definitive(task.result()["status"]):
-                winner = task.result()
-                break
-        if winner:
+    winner = None
+    for path in paths:
+        result = await _probe_path(path, token, cookies)
+        if winner is None or (winner.get("status") in (404, 405, None) and
+                             result.get("status") not in (404, 405, None)):
+            winner = result
+        # Stop on any real response (200/401/403/429/5xx); only fall through on 404/405.
+        if result.get("status") not in (404, 405):
             break
-    if winner is None:
-        settled = await asyncio.gather(*tasks)
-        for result in settled:
-            if _probe_definitive(result["status"]):
-                winner = result
-                break
-        if winner is None:
-            winner = settled[-1] if settled else {
-                "path": paths[0], "status": None, "body": {}, "err": ""
-            }
-    pending = [t for t in tasks if not t.done()]
-    for task in pending:
-        task.cancel()
-    if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
-
+    winner = winner or {"path": paths[0], "status": None, "body": {}, "err": ""}
     body = winner["body"] if isinstance(winner.get("body"), dict) else {}
     data = body.get("data") if isinstance(body.get("data"), dict) else body
     if not isinstance(data, dict):
         data = {}
-    phone = extract_phone_from_data(data) or extract_phone_from_data(body)
+    user = data.get("user") if isinstance(data.get("user"), dict) else (
+        body.get("user") if isinstance(body.get("user"), dict) else {})
+    merged = {**body, **data, **user}
+    phone = extract_phone_from_data(data) or extract_phone_from_data(body) or extract_phone_from_data(user)
+    name = extract_name_from_data(data) or extract_name_from_data(body) or extract_name_from_data(user)
+    email = merged.get("email")
     note = _probe_note(winner.get("status"), body, winner.get("path") or paths[0],
                        winner.get("err") or "")
-    return winner.get("status"), phone, data, note
+    info = {"name": name, "email": email, "phone": phone, "path": winner.get("path") or paths[0],
+            "keys": sorted(str(k) for k in list(body.keys())[:20])}
+    return winner.get("status"), phone, {**data, "_health": info}, note
 
 async def probe_slot_token(chat_str, slot, allow_refresh=True):
     chat_str, slot = str(chat_str), str(slot)
@@ -1774,28 +1801,136 @@ async def probe_slot_token(chat_str, slot, allow_refresh=True):
         if new_token:
             entry = {**entry, "token": new_token}
             token = new_token
-    status, phone, _data, note = await chow_profile(token, (entry or {}).get("cookies"))
+    status, phone, data, note = await chow_profile(token, (entry or {}).get("cookies"))
     if status in (401, 403) and allow_refresh and _refresh_allowed(entry):
         new_token = await refresh_slot_token(chat_str, slot, entry, force=True)
         if new_token:
             entry = {**entry, "token": new_token}
             token = new_token
-            status, phone, _data, note = await chow_profile(token, (entry or {}).get("cookies"))
+            status, phone, data, note = await chow_profile(token, (entry or {}).get("cookies"))
     if phone and str(phone) != str((entry or {}).get("phone") or ""):
         set_slot_phone(chat_str, slot, phone)
         entry = {**entry, "phone": str(phone)[:15]}
+    info = (data or {}).get("_health", {}) if isinstance(data, dict) else {}
+    path = info.get("path") or "/customer/profile"
+    top_keys = info.get("keys") or (sorted(str(k) for k in list(data.keys())[:20]) if isinstance(data, dict) else [])
+    body_msg = str(note or "").lower()
     if status == 200:
         state = "active"
-    elif status in (401, 403):
+    elif status in (401, 403) or "signed out" in body_msg or "unauthorized" in body_msg:
         state = "expired"
     elif status is None:
         state = "unreachable"
     else:
         state = "error"
+    print(f"[health] S{slot} url={path} http={status} keys={top_keys}", flush=True)
     return {
-        "slot": slot, "state": state, "status": status, "note": note,
-        "phone": phone or (entry or {}).get("phone"), "entry": entry,
+        "slot": slot, "state": state, "status": status, "note": note, "path": path,
+        "phone": phone or (entry or {}).get("phone"),
+        "name": info.get("name"), "email": info.get("email"), "entry": entry,
     }
+
+def _parse_dt(ts):
+    if ts is None or ts == "":
+        return None
+    if isinstance(ts, (int, float)):
+        val = float(ts)
+        return val / 1000.0 if val > 1e12 else val
+    s = str(ts).strip()
+    try:
+        val = float(s)
+        return val / 1000.0 if val > 1e12 else val
+    except (TypeError, ValueError):
+        pass
+    try:
+        from datetime import datetime, timezone
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+def parse_vouchers(payload, now=None):
+    """Parse a verified-shaped /customer/promo-code or /customer/discount response."""
+    if now is None:
+        now = time.time()
+    entries = payload
+    if isinstance(payload, dict):
+        entries = payload.get("data")
+        if isinstance(entries, dict):
+            for k in ("promo_codes", "vouchers", "discounts", "results"):
+                if isinstance(entries.get(k), list):
+                    entries = entries[k]
+                    break
+    if not isinstance(entries, list):
+        return None
+    out = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        code = item.get("code") or item.get("promo_code") or item.get("voucher_code")
+        if not isinstance(code, str) or not code.strip():
+            continue
+        if item.get("is_valid") in (0, False, "0", "false"):
+            continue
+        vstatus = str(item.get("voucher_status") or item.get("status") or "").lower()
+        if vstatus in ("expired", "redeemed", "used", "inactive", "invalid"):
+            continue
+        exp = _parse_dt(item.get("expiry_time") or item.get("expires_at") or item.get("expiry_date"))
+        if exp is not None and exp <= now:
+            continue
+        used = item.get("usage_count")
+        max_used = item.get("maximum_usage_count")
+        if isinstance(max_used, (int, float)) and max_used > 0 and isinstance(used, (int, float)) and used >= max_used:
+            continue
+        title = item.get("title") or item.get("display_name") or item.get("note") or "Voucher"
+        balance = None
+        for key in ("remaining_balance", "balance", "voucher_worth", "amount", "value"):
+            if isinstance(item.get(key), (int, float)):
+                balance = item.get(key)
+                break
+        min_order = item.get("minimum_order_amount")
+        vendors = item.get("vendor_ids") or ([] if item.get("vendor_id") is None else [item.get("vendor_id")])
+        out.append({
+            "code": code.strip(), "title": str(title), "expiry_ts": exp,
+            "expiry_text": format_wat_datetime(exp) if exp else "No expiry",
+            "balance": balance, "min_order": min_order,
+            "vendors": vendors, "note": item.get("note"),
+        })
+    return out
+
+async def fetch_slot_vouchers(entry, token=None, cookies=None):
+    token = token or (entry or {}).get("token")
+    if not token:
+        return {"available": False, "verified": False, "vouchers": [], "error": "no token"}
+    last_status = None
+    for path in VOUCHER_PROBE_PATHS:
+        try:
+            res = await _CD_CLIENT.get(
+                f"{CHOW_API_BASE}{path}", headers=chow_headers(token),
+                cookies=cookies or (entry or {}).get("cookies") or None, timeout=AUTH_TIMEOUT,
+            )
+        except Exception as e:  # noqa: BLE001
+            last_status = f"{path}: {e}"
+            continue
+        last_status = f"{path}: HTTP {res.status_code}"
+        if res.status_code == 200:
+            parsed = parse_vouchers(_safe_json(res))
+            if parsed is not None:
+                return {"available": True, "verified": True, "vouchers": parsed,
+                        "endpoint": path, "error": None}
+    return {"available": False, "verified": False, "vouchers": [],
+            "error": last_status or "endpoint not verified"}
+
+def format_voucher_line(v):
+    parts = [f"🎟️ `{v['code']}` — {v.get('title') or 'Voucher'}"]
+    if v.get("balance") is not None:
+        val = v["balance"]
+        parts.append(f"Balance: ₦{val/100:,.0f}" if val >= 100 else f"Balance: ₦{val:,.0f}")
+    if v.get("min_order"):
+        parts.append(f"Min order: ₦{v['min_order']/100:,.0f}")
+    if v.get("vendors"):
+        parts.append(f"Vendor restriction: {', '.join(str(x) for x in v['vendors'][:3])}")
+    parts.append(f"Exp: {v.get('expiry_text') or 'No expiry'}")
+    return " · ".join(parts)
 
 async def check_all_slots(chat_str, concurrency=4):
     chat_str = str(chat_str)
@@ -1822,38 +1957,110 @@ _STATE_ICON = {
     "empty": "⚫", "unreachable": "🟠", "error": "🟠",
 }
 
+def _health_slot_label(r):
+    slot = r.get("slot")
+    phone = r.get("phone") or ((r.get("entry") or {}).get("phone"))
+    name = r.get("name")
+    if name and phone:
+        who = f"{name} ({phone})"
+    elif name:
+        who = str(name)
+    elif phone:
+        who = str(phone)
+    else:
+        who = "Empty" if r.get("state") == "empty" else ""
+    return f"S{slot} · {who}" if who else f"S{slot}"
+
 def format_accounts_health(results, chat_str=None):
-    lines = ["🩺 *Account health check*", ""]
-    active = 0
+    lines = ["🩺 Accounts Health", ""]
+    counts = {"active": 0, "expired": 0, "error": 0, "empty": 0}
     for r in results:
         state = r.get("state")
         if state == "active":
-            active += 1
+            counts["active"] += 1
+        elif state == "expired":
+            counts["expired"] += 1
+        elif state == "empty":
+            counts["empty"] += 1
+        else:
+            counts["error"] += 1
         icon = _STATE_ICON.get(state, "⚪")
-        phone = r.get("phone") or ((r.get("entry") or {}).get("phone"))
-        label = f"{icon} S{r.get('slot')}"
-        if phone:
-            label += f"`{phone}`"
-        detail = {
-            "active": "active",
-            "expired": "token expired — sign in again with /login",
-            "empty": "empty — link with /login or /settoken",
-            "unreachable": "no response",
-            "error": "unexpected response",
-        }.get(state, state or "unknown")
-        note = r.get("note")
+        if state in ("error", "unreachable"):
+            icon = "🟠"
+        lines.append(f"{icon} {_health_slot_label(r)}")
         if state == "active":
-            left = token_seconds_left((r.get("entry") or {}).get("token"))
-            if left is not None:
-                detail += f" · {human_seconds(left)} left"
-        elif note and state != "empty":
-            detail += f" · {note}"
+            token = (r.get("entry") or {}).get("token")
+            left = token_seconds_left(token)
+            if left is not None and left > 0:
+                exp_ts = time.time() + left
+                lines.append(
+                    f"   Token: Active (expires {human_seconds(left)} · {format_wat_datetime(exp_ts)})"
+                )
+            else:
+                lines.append("   Token: Active")
+            vi = r.get("vouchers_info")
+            if isinstance(vi, dict) and vi.get("available"):
+                vs = vi.get("vouchers") or []
+                if vs:
+                    lines.append(f"   Vouchers: {len(vs)} active — see details below")
+                else:
+                    lines.append("   Vouchers: None")
+            else:
+                lines.append("   Vouchers: Unavailable (endpoint not verified)")
+        elif state == "expired":
+            lines.append("   Token: Expired — sign in again with /login")
+        elif state == "empty":
+            lines.append("   Link with /login or /settoken")
+        else:
+            status = r.get("status")
+            if status is not None:
+                lines.append(f"   Token: 🟠 Temporary error (HTTP {status})")
+            else:
+                lines.append("   Token: 🟠 Temporary error (timeout/network)")
         if chat_str is not None and state != "empty" and not is_slot_active_state(chat_str, r.get("slot")):
-            detail += " · ⏸️ disabled"
-        lines.append(f"{label} — {detail}")
-    lines.append("")
-    lines.append(f"🟢 active: `{active}` / `{len(results)}` slot(s)")
-    return "\n".join(lines)
+            lines.append("   Status: ⏸️ disabled")
+        lines.append("")
+    lines.append(
+        f"Summary: {counts['active']} active · {counts['expired']} expired · "
+        f"{counts['error']} errors · {counts['empty']} empty"
+    )
+    text = "\n".join(lines)
+    if len(text) > 3900:
+        text = text[:3850] + "\n…"
+    return text
+
+def format_slot_vouchers(results):
+    lines = ["🎟️ Slot Vouchers", ""]
+    any_active = False
+    for r in results:
+        if r.get("state") != "active":
+            continue
+        any_active = True
+        lines.append(f"🟢 {_health_slot_label(r)}")
+        vi = r.get("vouchers_info") or {}
+        if not vi.get("available"):
+            lines.append("   Vouchers: Unavailable (endpoint not verified)")
+            if vi.get("error"):
+                lines.append(f"   Tested: {str(vi['error'])[:180]}")
+        else:
+            vs = vi.get("vouchers") or []
+            if not vs:
+                lines.append("   Vouchers: None")
+            for v in vs:
+                lines.append("   " + format_voucher_line(v))
+        lines.append("")
+    if not any_active:
+        lines.append("No active slots with vouchers. Run 🩺 Accounts Health first.")
+    text = "\n".join(lines)
+    if len(text) > 3900:
+        text = text[:3850] + "\n…"
+    return text
+
+def build_health_keyboard():
+    return {"inline_keyboard": [[
+        {"text": "🎟️ View Slot Vouchers", "callback_data": "btn_slot_vouchers"},
+        {"text": "🔄 Re-check Health", "callback_data": "btn_health"},
+    ]]}
 
 def _phone_taken_by_other_slot(chat_str, phone, slot, country_code=None):
     tokens_db = load_json(TOKENS_FILE).get(str(chat_str), {}) or {}
@@ -4798,7 +5005,27 @@ async def handle_callback(update, tg_client):
         await answer_callback_query(cq_id, "Checking slots…")
         await send_telegram(chat_id, "🩺 Checking every slot against Chowdeck…")
         results = await check_all_slots(chat_str)
-        await send_telegram(chat_id, format_accounts_health(results, chat_str))
+        async def _attach_vouchers(r):
+            if r.get("state") == "active":
+                r["vouchers_info"] = await fetch_slot_vouchers(r.get("entry") or {})
+            return r
+        await asyncio.gather(*(_attach_vouchers(r) for r in results))
+        _last_health_results[chat_str] = results
+        await send_telegram(chat_id, format_accounts_health(results, chat_str),
+                            reply_markup=build_health_keyboard())
+    elif action == "btn_slot_vouchers":
+        await answer_callback_query(cq_id, "Vouchers")
+        results = _last_health_results.get(chat_str)
+        if not results:
+            results = await check_all_slots(chat_str)
+            async def _attach_vouchers2(r):
+                if r.get("state") == "active":
+                    r["vouchers_info"] = await fetch_slot_vouchers(r.get("entry") or {})
+                return r
+            await asyncio.gather(*(_attach_vouchers2(r) for r in results))
+            _last_health_results[chat_str] = results
+        await send_telegram(chat_id, format_slot_vouchers(results),
+                            reply_markup=build_health_keyboard())
     elif action == "btn_login_help":
         await answer_callback_query(cq_id, "Phone login")
         await send_telegram(chat_id, LOGIN_HELP_TEXT)
