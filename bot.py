@@ -6,6 +6,9 @@ _CHOW_MOBILE_HEADERS = {
     "x-chowdeck-api-version": "1",
 }
 
+_REFRESH_SIGNED_OUT_COOLDOWN = 3600.0  # 1 hour
+_refresh_signed_out_until = {}
+
 
 
 import hashlib
@@ -103,6 +106,7 @@ def store_slot_token(chat_str, slot, token, origin="otp", phone=None, country_co
         existing["cookies"] = cookies
     
     user_slots[slot] = existing
+    _refresh_signed_out_until.pop((chat_str, slot), None)
     save_json(TOKENS_FILE, tokens_db)
 
 def render_subscription_gate(chat_id, msg_id=None, chat_str=None):
@@ -1209,6 +1213,7 @@ def parse_and_store_credentials(raw_input, chat_str, slot):
         "cookies": extracted_cookies,
         "phone": str(final_phone)[:15] if final_phone else None,
     }
+    _refresh_signed_out_until.pop((str(chat_str), str(slot)), None)
     save_json(TOKENS_FILE, tokens_db)
     return extracted_token
 
@@ -1582,15 +1587,26 @@ async def chow_resend_otp(phone, country_code, otp_type="sign_in"):
     msg = str((body or {}).get("message") or "")
     return False, msg or f"Resend rejected (HTTP {res.status_code})."
 
-async def chow_refresh_token(token):
+async def _chow_refresh_token_info(token):
+    """Return (new_token_or_None, signed_out_bool) from /auth/refresh-token."""
     if not token:
-        return None
+        return None, False
     res, body = await _auth_post("/auth/refresh-token", {"token": token})
-    if res is None or res.status_code not in (200, 201):
-        return None
-    data = body.get("data") if isinstance(body.get("data"), dict) else {}
-    new = data.get("token") or (body or {}).get("token")
-    return str(new) if new else None
+    if res is None:
+        return None, False
+    msg = str(body or "").lower()
+    if res.status_code == 401 and "signed out" in msg:
+        return None, True
+    if res.status_code not in (200, 201):
+        return None, False
+    data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+    new = data.get("token") or (body or {}).get("token") if isinstance(body, dict) else None
+    return (str(new) if new else None), False
+
+
+async def chow_refresh_token(token):
+    new_token, _signed_out = await _chow_refresh_token_info(token)
+    return new_token
 
 _refresh_tasks = {}
 _refresh_lock = threading.Lock()
@@ -1621,14 +1637,26 @@ def _token_needs_refresh(entry):
 
 async def refresh_slot_token(chat_str, slot, entry=None, force=False):
     chat_str, slot = str(chat_str), str(slot)
+    key = (chat_str, slot)
     if entry is None:
         entry = ((load_json(TOKENS_FILE).get(chat_str) or {}).get(slot)) or {}
     token = (entry or {}).get("token")
     if not token or (not force and not _token_needs_refresh(entry)):
         return token
-    new_token = await chow_refresh_token(token)
+    if time.time() < _refresh_signed_out_until.get(key, 0):
+        return None
+    new_token, signed_out = await _chow_refresh_token_info(token)
+    if signed_out:
+        _refresh_signed_out_until[key] = time.time() + _REFRESH_SIGNED_OUT_COOLDOWN
+        print(
+            f"[auth] refresh {chat_str}/{slot} 401 signed out; cooling down 1h "
+            "until /login or /settoken",
+            flush=True,
+        )
+        return None
     if not new_token:
         return None
+    _refresh_signed_out_until.pop(key, None)
     store_slot_token(
         chat_str, slot, new_token,
         phone=(entry or {}).get("phone"),
@@ -1650,6 +1678,8 @@ async def _refresh_worker(chat_str, slot, entry):
 
 def start_token_refresh(chat_str, slot, entry):
     key = (str(chat_str), str(slot))
+    if time.time() < _refresh_signed_out_until.get(key, 0):
+        return None
     with _refresh_lock:
         task = _refresh_tasks.get(key)
         if task is None or task.done():
@@ -3826,6 +3856,21 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 process_text_global(text, require_caps=True), loop_ref
             )
         self._send_json(200, {"status": "ok"})
+
+    def send_error(self, code, message=None, explain=None):
+        if message and "Bad request version" in str(message):
+            self.close_connection = True
+            return
+        super().send_error(code, message, explain)
+
+    def log_error(self, fmt, *args):
+        try:
+            msg = fmt % args if args else str(fmt)
+        except Exception:
+            msg = str(fmt)
+        if "Bad request version" in msg:
+            return
+        print(f"[webhook] {self.address_string()} - {msg}", flush=True)
 
     def log_message(self, fmt, *args):
         return

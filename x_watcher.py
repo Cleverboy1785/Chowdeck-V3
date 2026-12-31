@@ -46,11 +46,14 @@ DISPATCHED_CODES_FILE = "dispatched_codes.json"
 SEEN_TWEETS_CAP = 500
 DISPATCHED_CODE_TTL = 30 * 60  # 30 minutes
 FXTWITTER_FAIL_BACKOFF = 30.0  # seconds
+FXTWITTER_PEAK_NO_BACKUP_BACKOFF = 15.0  # cap retry backoff during peak when no backups
 FXTWITTER_ESCALATE_AFTER = 5   # consecutive fails before backups
 FXTWITTER_DOWN_ALERT_AFTER = 15 * 60  # 15 minutes
 FXTWITTER_ALERT_EVERY = 60 * 60       # max once per hour
+FXTWITTER_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
 POST_SUCCESS_DISPATCH_GUARD = 120.0   # optional guard for fresh posts
 OCR_SPACE_MAX_BYTES = 1024 * 1024     # 1 MB
+MAX_TWEET_AGE_MINUTES = 10.0          # default max age for dispatch eligibility
 
 PROMO_KEYWORDS = {
     "code", "codes", "promo", "promos", "voucher", "vouchers", "coupon",
@@ -65,6 +68,11 @@ STRONG_PROMO_KEYWORDS = {
     "code", "codes", "promo", "promos", "voucher", "vouchers", "coupon",
     "coupons", "claim", "redeem", "discount", "drop", "drops", "giveaway",
     "chow", "chowdeck", "flash", "sale", "credit", "naira", "ngn",
+}
+
+# Explicit keywords that may immediately precede a code candidate in multi-word tweets.
+EXPLICIT_PROMO_KEYWORDS = {
+    "code", "codes", "promo", "promos", "voucher", "vouchers", "with", "use",
 }
 
 STOPWORDS = {
@@ -88,6 +96,11 @@ STOPWORDS = {
     "MEAL", "MEALS", "DEAL", "DEALS", "CLAIM", "REDEEM", "DISCOUNT",
     "LIMITED", "FLASH", "SALE", "CREDIT", "NGN", "NAIRA", "DROP", "DROPS",
     "GIVEAWAY", "RUSH", "COUPON", "COUPONS", "CHOW", "TIMESTAMP",
+    "WALLET", "BANK", "MONEY", "CASH", "ALERT", "DATA", "AIRTIME",
+    "WINNER", "PAYMENT", "TRANSFER", "REWARD", "BONUS", "LOYALTY",
+    "REFERRAL", "ACCOUNT", "PROFILE", "FOLLOW", "REPOST", "COMMENT",
+    "REPLY", "CLICK", "HOURS", "MINS", "YESTERDAY", "FASTEST",
+    "FINGERS", "ELLADEYFORYOU", "YELLOTIDE", "MTN",
 }
 
 # ---------------------------------------------------------------------------
@@ -114,6 +127,8 @@ def _env_list(name: str, default: str = "") -> List[str]:
 
 
 def load_config() -> Dict[str, Any]:
+    raw_peak = os.getenv("X_PEAK_HOURS_WAT", "9-23")
+    norm_peak, peak_warning = normalize_peak_hours(raw_peak)
     return {
         "enabled": _env_bool("ENABLE_X_WATCHER", False),
         "providers": _env_list("X_WATCHER_PROVIDERS", "fxtwitter,weir,getxapi"),
@@ -128,7 +143,9 @@ def load_config() -> Dict[str, Any]:
         "target_user_ids": _env_list("TARGET_USER_IDS", ""),
         "poll_interval": _env_float("X_POLL_INTERVAL_SECONDS", 20.0),
         "offpeak_interval": _env_float("X_OFFPEAK_POLL_INTERVAL_SECONDS", 90.0),
-        "peak_hours_wat": os.getenv("X_PEAK_HOURS_WAT", "9-23").strip() or "9-23",
+        "peak_hours_wat": norm_peak,
+        "peak_hours_warning": peak_warning,
+        "max_tweet_age_minutes": _env_float("MAX_TWEET_AGE_MINUTES", MAX_TWEET_AGE_MINUTES),
         "gemini_api_key": os.getenv("GEMINI_API_KEY", "").strip(),
         "gemini_ocr_model": os.getenv("GEMINI_OCR_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
         "ocr_space_api_key": os.getenv("OCR_SPACE_API_KEY", "").strip(),
@@ -144,9 +161,41 @@ def wat_hour(now_utc_ts: Optional[float] = None) -> int:
     return (now + timedelta(hours=1)).hour
 
 
+def normalize_peak_hours(peak_hours: Any) -> tuple:
+    """Return (normalized_range, warning_or_None) for X_PEAK_HOURS_WAT.
+
+    Accepts ranges like "9-23". A single integer like "20" is treated as
+    0-23 (all-day peak) with a warning instead of throttling most of the day.
+    """
+    raw = str(peak_hours if peak_hours is not None else "").strip()
+    if "-" in raw:
+        start_s, end_s = raw.split("-", 1)
+        try:
+            start, end = int(start_s.strip()), int(end_s.strip())
+            if 0 <= start <= 23 and 0 <= end <= 23:
+                return f"{start}-{end}", None
+        except (TypeError, ValueError):
+            pass
+        return "9-23", f"invalid X_PEAK_HOURS_WAT={raw!r}; defaulting to 9-23"
+    if raw:
+        try:
+            single = int(raw)
+            if 0 <= single <= 23:
+                return "0-23", (
+                    f"X_PEAK_HOURS_WAT={raw!r} is a single hour; treating it as 0-23 "
+                    "(all-day peak) to avoid throttling"
+                )
+        except (TypeError, ValueError):
+            pass
+    if raw:
+        return "9-23", f"invalid X_PEAK_HOURS_WAT={raw!r}; defaulting to 9-23"
+    return "9-23", None
+
+
 def is_peak_wat(now_utc_ts: Optional[float] = None, peak_hours: str = "9-23") -> bool:
+    normalized, _warning = normalize_peak_hours(peak_hours)
     try:
-        start_s, end_s = peak_hours.split("-", 1)
+        start_s, end_s = normalized.split("-", 1)
         start, end = int(start_s), int(end_s)
     except Exception:
         start, end = 9, 23
@@ -178,6 +227,8 @@ _AMOUNT_RE = re.compile(
     r"|\b\d[\d,]*(?:\.\d+)?\s?(?:k|m)?\s*(?:off|discount|naira|ngn|%)\b",
     re.IGNORECASE,
 )
+_SHORTHAND_RE = re.compile(r"^\d+(?:[.,]\d+)?[KMB]$", re.IGNORECASE)
+_YEAR_RE = re.compile(r"^\d{4,6}$")
 
 
 def strip_noise(text: str) -> str:
@@ -200,27 +251,23 @@ def extract_codes_from_text(text: str) -> List[str]:
 
     Rules:
       * URLs, @handles, #hashtags, timestamps and amounts are stripped first.
-      * Pure-digit tokens and STOPWORDS are rejected.
-      * Mixed alphanumeric tokens (letters + digits, 4-18 chars) are always eligible.
-      * Uppercase 5-18 char alphabetic tokens are eligible when near a promo
-        keyword or when the tweet is very short (<= 3 tokens).
-      * Mixed-case tokens are eligible only near a promo keyword.
-      * Tokens are scored so the most code-like candidates come first.
+      * Shorthand counts/amounts (100K, 2M), years (2026), pure-digit tokens
+        and STOPWORDS are rejected.
+      * Standalone 1-token tweets accept an all-caps alphanumeric token of
+        length >= 6 that is not a stopword (e.g. MTNYELLOTID).
+      * Multi-word tweets only accept:
+          (a) uppercase tokens containing both letters and digits (5-20 chars),
+              e.g. YELLOT1D3MTN, MTNYELLOTID3, 0AUCONVO2026, DECK11, OR
+          (b) uppercase alphanumeric tokens (5-20 chars) that immediately
+              follow an explicit promo keyword (code/promo/voucher/with/use).
     """
-    cleaned = strip_noise(text)
+    raw_text = str(text or "")
+    cleaned = strip_noise(raw_text)
     tokens = re.findall(r"[A-Za-z0-9]+", cleaned)
     if not tokens:
         return []
-    promo_idx = {i for i, t in enumerate(tokens) if _is_token_promo(t)}
-    strong_idx = {i for i, t in enumerate(tokens) if t.strip().lower() in STRONG_PROMO_KEYWORDS}
-    has_promo = bool(promo_idx)
 
-    def near_promo(i: int) -> bool:
-        return any(abs(i - j) <= 3 for j in promo_idx)
-
-    def near_strong_promo(i: int) -> bool:
-        return any(abs(i - j) <= 3 for j in strong_idx)
-
+    strict_multi = len(raw_text.strip()) > 25 or len(tokens) > 2
     scored: List[tuple] = []
     seen = set()
     for i, raw in enumerate(tokens):
@@ -229,37 +276,33 @@ def extract_codes_from_text(text: str) -> List[str]:
             continue
         if code in STOPWORDS or code.startswith("INVITE"):
             continue
-        if code.isdigit():
-            continue
-        if not any(c.isalpha() for c in code):
+        if code.isdigit() or _SHORTHAND_RE.match(code) or _YEAR_RE.match(code):
             continue
         has_digit = any(c.isdigit() for c in code)
-        mixed_alnum = has_digit and len(code) <= 18
-        is_upper = raw == raw.upper() and raw != raw.lower()
-        is_mixed_case = raw != raw.upper() and raw != raw.lower()
-        near = near_promo(i)
-
-        eligible = False
-        score = 0
-        if mixed_alnum:
-            eligible = True
-            score += 40
-            if len(code) > 18:
-                eligible = False
-        elif is_upper and 5 <= len(code) <= 18:
-            if near_strong_promo(i) or len(tokens) <= 3:
-                eligible = True
-                score += 30
-        elif is_mixed_case and near:
-            eligible = True
-            score += 20
-
-        if not eligible:
+        has_alpha = any(c.isalpha() for c in code)
+        if not has_alpha:
             continue
-        if near:
-            score += 25
-        if has_promo:
-            score += 10
+        is_upper = raw == raw.upper() and raw != raw.lower()
+
+        if len(tokens) == 1:
+            if not (is_upper and 6 <= len(code) <= 20):
+                continue
+            score = 35
+        else:
+            mixed_upper_alnum = is_upper and has_digit and 5 <= len(code) <= 20
+            follows_explicit_promo = (
+                i > 0
+                and tokens[i - 1].strip().lower() in EXPLICIT_PROMO_KEYWORDS
+                and is_upper
+                and 5 <= len(code) <= 20
+            )
+            if not (mixed_upper_alnum or follows_explicit_promo):
+                continue
+            score = 40 if mixed_upper_alnum else 30
+            if follows_explicit_promo:
+                score += 25
+        if (not strict_multi) and len(tokens) > 1:
+            score += 5
         if 5 <= len(code) <= 12:
             score += 5
         if code in seen:
@@ -370,6 +413,38 @@ def extract_photo_urls(raw_tweet: Any) -> List[str]:
 # ---------------------------------------------------------------------------
 # Tweet normalisation
 # ---------------------------------------------------------------------------
+def _parse_created_ts(value: Any) -> float:
+    """Parse epoch seconds/ms or date strings into a UTC epoch timestamp."""
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, (int, float)):
+        try:
+            ts = float(value)
+            if ts > 1e12:
+                ts /= 1000.0
+            return ts
+        except (TypeError, ValueError):
+            return 0.0
+    s = str(value).strip()
+    if not s:
+        return 0.0
+    try:
+        ts = float(s)
+        if ts > 1e12:
+            ts /= 1000.0
+        return ts
+    except (TypeError, ValueError):
+        pass
+    try:
+        return datetime.strptime(s, "%a %b %d %H:%M:%S %z %Y").timestamp()
+    except Exception:
+        pass
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
 def normalize_fxtwitter(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Normalise one fxtwitter /2 status result (or v1 tweet object)."""
     if not isinstance(raw, dict):
@@ -384,15 +459,14 @@ def normalize_fxtwitter(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     is_reply = bool(replying_to)
     if isinstance(replying_to, dict):
         is_reply = bool(replying_to.get("status") or replying_to.get("screen_name"))
-    created = raw.get("created_timestamp")
-    try:
-        created_ts = float(created) if created is not None else 0.0
-    except (TypeError, ValueError):
-        created_ts = 0.0
+    created_ts = _parse_created_ts(raw.get("created_timestamp"))
+    if not created_ts:
+        created_ts = _parse_created_ts(raw.get("created_at") or raw.get("createdAt"))
     return {
         "id": str(tid),
         "text": str(raw.get("text") or ""),
         "author": str(author.get("screen_name") or ""),
+        "author_id": str(author.get("id") or raw.get("author_id") or ""),
         "created_ts": created_ts,
         "is_reply": is_reply,
         "is_repost": bool(raw.get("reposted_by")),
@@ -432,6 +506,7 @@ def normalize_weir(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "id": str(tid),
         "text": text,
         "author": str(author.get("username") or author.get("screen_name") or ""),
+        "author_id": str(author.get("id") or raw.get("author_id") or ""),
         "created_ts": created_ts,
         "is_reply": is_reply,
         "is_repost": bool(retweeted),
@@ -469,6 +544,7 @@ def normalize_getxapi(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "id": str(tid),
         "text": str(raw.get("text") or ""),
         "author": str(author.get("userName") or author.get("username") or author.get("screen_name") or ""),
+        "author_id": str(author.get("id") or raw.get("author_id") or ""),
         "created_ts": created_ts,
         "is_reply": is_reply,
         "is_repost": bool(raw.get("retweeted_tweet") or raw.get("retweeted")),
@@ -609,39 +685,68 @@ async def ocr_codes_from_photos(
 # ---------------------------------------------------------------------------
 # Provider fetchers. Each returns (tweets: list, error: Optional[str]).
 # ---------------------------------------------------------------------------
+def _fxtwitter_body_snippet(res: Any) -> str:
+    try:
+        text = res.text or ""
+    except Exception:
+        text = ""
+    return str(text)[:180]
+
+
 async def fetch_fxtwitter(
     client: httpx.AsyncClient, cfg: Dict[str, Any], handle: str, media: bool = False
 ) -> tuple:
     base = cfg.get("fxtwitter_base", FXTWITTER_BASE_DEFAULT)
     endpoint = "media" if media else "statuses"
     url = f"{base}/2/profile/{handle}/{endpoint}"
-    params = {"count": 20}
-    if not media:
-        params["with_replies"] = 1
+    full_url = f"{url}?count=20" + ("" if media else "&with_replies=1")
     try:
-        res = await client.get(url, params=params, headers={"User-Agent": USER_AGENT})
+        res = await client.get(
+            full_url,
+            headers={"User-Agent": USER_AGENT},
+            timeout=FXTWITTER_TIMEOUT,
+        )
     except Exception as e:
-        return [], f"fxtwitter request error: {e}"
+        return [], f"fxtwitter request error url={full_url}: {e}"
     # 204 No Content is a valid "no new posts" response: not an error and no body to parse.
     if res.status_code == 204:
         return [], None
     if res.status_code != 200:
-        return [], f"fxtwitter http {res.status_code}"
+        snippet = _fxtwitter_body_snippet(res)
+        return [], f"fxtwitter http {res.status_code} url={full_url} body={snippet!r}"
     try:
         data = res.json()
     except Exception:
-        return [], "fxtwitter invalid json"
+        snippet = _fxtwitter_body_snippet(res)
+        return [], f"fxtwitter invalid json url={full_url} body={snippet!r}"
     if not isinstance(data, dict):
-        return [], "fxtwitter unexpected payload"
+        snippet = _fxtwitter_body_snippet(res)
+        return [], f"fxtwitter unexpected payload url={full_url} body={snippet!r}"
+    code_val = data.get("code")
+    if code_val is not None:
+        try:
+            code_int = int(code_val)
+        except (TypeError, ValueError):
+            code_int = None
+        if code_int not in (200, 204):
+            snippet = _fxtwitter_body_snippet(res)
+            return [], f"fxtwitter json code {code_val} url={full_url} body={snippet!r}"
     results = data.get("results")
     if not isinstance(results, list):
         return [], None
+    profile = data.get("user") if isinstance(data.get("user"), dict) else {}
+    if not profile and isinstance(data.get("profile"), dict):
+        profile = data.get("profile")
+    profile_id = str(profile.get("id") or data.get("user_id") or "").strip()
     tweets = []
     for item in results:
         norm = normalize_fxtwitter(item)
         if not norm or norm["is_reply"]:
             continue
+        if not norm.get("author_id") and profile_id.isdigit():
+            norm["author_id"] = profile_id
         norm["source"] = "fxtwitter"
+        norm["target_handle"] = str(handle)
         tweets.append(norm)
     return tweets, None
 
@@ -760,6 +865,8 @@ class XWatcher:
         self._seen_ids: List[str] = []
         self._seen_set = set()
         self._seen_initialized = False
+        self._max_seen_id: Dict[str, int] = {}
+        self._handle_id_cache: Dict[str, str] = {}
         self._dispatched: Dict[str, float] = {}
         self._primary_fails = 0
         self._fx_down_since: Optional[float] = None
@@ -786,6 +893,14 @@ class XWatcher:
         self._seen_initialized = bool(seen.get("initialized")) if isinstance(seen, dict) else False
         if self._seen_ids:
             self._seen_initialized = True
+        raw_max = seen.get("max_seen_id") if isinstance(seen, dict) else {}
+        self._max_seen_id = {}
+        if isinstance(raw_max, dict):
+            for handle_key, value in raw_max.items():
+                try:
+                    self._max_seen_id[str(handle_key).lower()] = int(value)
+                except (TypeError, ValueError):
+                    continue
 
         disp = self.load_json(self.dispatched_file) or {}
         codes = disp.get("codes") if isinstance(disp, dict) else {}
@@ -797,6 +912,17 @@ class XWatcher:
             for k, v in codes.items()
             if isinstance(v, (int, float)) and now - float(v) <= DISPATCHED_CODE_TTL
         }
+
+    def _bump_max_seen(self, handle_key: str, tid: str) -> None:
+        key = str(handle_key or "").strip().lower()
+        if not key:
+            return
+        try:
+            tid_int = int(str(tid))
+        except (TypeError, ValueError):
+            return
+        if tid_int > self._max_seen_id.get(key, 0):
+            self._max_seen_id[key] = tid_int
 
     def _record_seen(self, new_ids: List[str]) -> None:
         for tid in new_ids:
@@ -810,6 +936,7 @@ class XWatcher:
             self._seen_set = set(self._seen_ids)
         self.save_json(self.seen_file, {
             "ids": self._seen_ids,
+            "max_seen_id": dict(self._max_seen_id),
             "initialized": True,
             "updated_at": time.time(),
         })
@@ -836,6 +963,12 @@ class XWatcher:
         ids = [str(i).strip() for i in (self.cfg.get("target_user_ids") or []) if str(i).strip()]
         handles: List[str] = []
         for name in names:
+            if name.lower().startswith("id:"):
+                bare = name[3:].strip()
+                if not bare.isdigit():
+                    continue
+                handles.append(f"id:{bare}" if provider == "fxtwitter" else bare)
+                continue
             handles.append(name)
         for uid in ids:
             bare = uid[3:] if uid.lower().startswith("id:") else uid
@@ -855,6 +988,23 @@ class XWatcher:
                 out.append(h)
         return out
 
+    def _cache_author_ids(self, handle: str, tweets: List[Dict[str, Any]]) -> None:
+        for tweet in tweets or []:
+            author_id = str(tweet.get("author_id") or "").strip()
+            if not author_id.isdigit():
+                continue
+            for key in (
+                str(handle or "").strip().lower(),
+                str(tweet.get("author") or "").strip().lstrip("@").lower(),
+            ):
+                if key and not key.startswith("id:"):
+                    self._handle_id_cache[key] = author_id
+            break
+
+    @staticmethod
+    def _is_fx_404_500_error(err: str) -> bool:
+        return bool(re.search(r"(?:http|json code)\s+(?:404|500)\b", str(err or "")))
+
     # -- providers ---------------------------------------------------------
     async def _poll_fxtwitter(self, tweets_out: List[Dict[str, Any]], cycle: int) -> bool:
         handles = self._handles_for("fxtwitter")
@@ -865,8 +1015,18 @@ class XWatcher:
             res, err = await fetch_fxtwitter(self.client, self.cfg, handle, media=False)
             if err:
                 self.log(f"[x-watcher] fxtwitter {handle}: {err}")
+                if self._is_fx_404_500_error(err):
+                    self.log(f"[x-watcher] fxtwitter {handle}: statuses failed; trying /media fallback")
+                    mres, merr = await fetch_fxtwitter(self.client, self.cfg, handle, media=True)
+                    if merr:
+                        self.log(f"[x-watcher] fxtwitter media fallback {handle}: {merr}")
+                    else:
+                        any_ok = True
+                        self._cache_author_ids(handle, mres)
+                        tweets_out.extend(mres)
                 continue
             any_ok = True
+            self._cache_author_ids(handle, res)
             tweets_out.extend(res)
             check_media = bool(self.cfg.get("fxtwitter_check_media")) or (cycle % 2 == 0)
             if check_media:
@@ -874,6 +1034,7 @@ class XWatcher:
                 if merr:
                     self.log(f"[x-watcher] fxtwitter media {handle}: {merr}")
                 else:
+                    self._cache_author_ids(handle, mres)
                     tweets_out.extend(mres)
         return any_ok
 
@@ -980,6 +1141,31 @@ class XWatcher:
             except Exception as e:
                 self.log(f"[x-watcher] on_code_detected error for {code}: {e}")
 
+    @staticmethod
+    def _tweet_handle_key(tweet: Dict[str, Any]) -> str:
+        key = str(
+            tweet.get("target_handle")
+            or tweet.get("author")
+            or ""
+        ).strip().lstrip("@").lower()
+        return key
+
+    @staticmethod
+    def _tweet_created_ts(tweet: Dict[str, Any]) -> float:
+        try:
+            created_ts = float(tweet.get("created_ts") or 0.0)
+        except (TypeError, ValueError):
+            created_ts = 0.0
+        if created_ts > 0:
+            return created_ts
+        raw = tweet.get("raw") if isinstance(tweet.get("raw"), dict) else {}
+        for key in ("created_timestamp", "created_at", "createdAt"):
+            if key in raw and raw.get(key) not in (None, ""):
+                parsed = _parse_created_ts(raw.get(key))
+                if parsed > 0:
+                    return parsed
+        return 0.0
+
     async def handle_new_tweets(self, tweets: List[Dict[str, Any]]) -> None:
         ordered = sorted(
             tweets or [],
@@ -990,6 +1176,7 @@ class XWatcher:
         )
         page_ids: List[str] = []
         page_seen = set()
+        page_tweets: Dict[str, Dict[str, Any]] = {}
         for t in ordered:
             tid = str(t.get("id") or "")
             if not tid or tid in page_seen:
@@ -998,20 +1185,44 @@ class XWatcher:
                 continue
             page_seen.add(tid)
             page_ids.append(tid)
+            page_tweets[tid] = t
 
         if not self._seen_initialized:
             # First baseline: mark everything seen without firing old codes.
+            for tid in page_ids:
+                tweet = page_tweets.get(tid) or {}
+                self._bump_max_seen(self._tweet_handle_key(tweet), tid)
             self._record_seen(page_ids)
             self._seen_initialized = True
             return
 
+        try:
+            max_age_minutes = float(
+                self.cfg.get("max_tweet_age_minutes", MAX_TWEET_AGE_MINUTES)
+            )
+        except (TypeError, ValueError):
+            max_age_minutes = MAX_TWEET_AGE_MINUTES
+        max_age_seconds = max(0.0, max_age_minutes) * 60.0
+        now = time.time()
+
         for tid in page_ids:
+            tweet = page_tweets.get(tid) or {}
+            hkey = self._tweet_handle_key(tweet)
             if tid in self._seen_set:
+                self._bump_max_seen(hkey, tid)
                 continue
+            tid_int = int(tid) if tid.isdigit() else 0
+            max_seen = self._max_seen_id.get(hkey, 0)
+            if tid_int and max_seen and tid_int <= max_seen:
+                self._record_seen([tid])
+                continue
+            created_ts = self._tweet_created_ts(tweet)
+            if created_ts > 0 and max_age_seconds > 0 and (now - created_ts) > max_age_seconds:
+                self._bump_max_seen(hkey, tid)
+                self._record_seen([tid])
+                continue
+            self._bump_max_seen(hkey, tid)
             self._record_seen([tid])
-            tweet = next((t for t in ordered if str(t.get("id") or "") == tid), None)
-            if not tweet:
-                continue
             try:
                 await self._dispatch_tweet(tweet)
             except Exception as e:
@@ -1040,7 +1251,20 @@ class XWatcher:
             self._primary_fails += 1
             interval = poll_interval_for(self.cfg)
             if self._primary_fails < FXTWITTER_ESCALATE_AFTER:
-                return max(FXTWITTER_FAIL_BACKOFF, interval) if primary == "fxtwitter" else interval
+                if primary == "fxtwitter":
+                    backoff = max(FXTWITTER_FAIL_BACKOFF, interval)
+                    has_backups = bool(
+                        self.cfg.get("weir_api_key") or self.cfg.get("twitter_api_keys")
+                    )
+                    if (
+                        not has_backups
+                        and is_peak_wat(
+                            None, self.cfg.get("peak_hours_wat", "9-23")
+                        )
+                    ):
+                        backoff = min(backoff, FXTWITTER_PEAK_NO_BACKUP_BACKOFF)
+                    return backoff
+                return interval
             # Escalate to backups only after 5 consecutive primary failures.
             for backup in providers[1:]:
                 if backup == "weir":
@@ -1074,6 +1298,13 @@ class XWatcher:
         if not cfg.get("enabled"):
             self.log("[x-watcher] disabled (ENABLE_X_WATCHER=false)")
             return
+        if cfg.get("peak_hours_warning"):
+            self.log(f"[x-watcher] WARNING: {cfg['peak_hours_warning']}")
+        else:
+            norm_peak, peak_warning = normalize_peak_hours(cfg.get("peak_hours_wat", "9-23"))
+            if peak_warning:
+                self.log(f"[x-watcher] WARNING: {peak_warning}")
+            cfg["peak_hours_wat"] = norm_peak
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(20.0, connect=10.0),
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
