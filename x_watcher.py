@@ -47,7 +47,8 @@ SEEN_TWEETS_CAP = 500
 DISPATCHED_CODE_TTL = 30 * 60  # 30 minutes
 FXTWITTER_FAIL_BACKOFF = 30.0  # seconds
 FXTWITTER_PEAK_NO_BACKUP_BACKOFF = 15.0  # cap retry backoff during peak when no backups
-FXTWITTER_ESCALATE_AFTER = 5   # consecutive fails before backups
+FXTWITTER_FAIL_THRESHOLD = 2   # consecutive statuses failures before backups
+FXTWITTER_ESCALATE_AFTER = FXTWITTER_FAIL_THRESHOLD
 FXTWITTER_DOWN_ALERT_AFTER = 15 * 60  # 15 minutes
 FXTWITTER_ALERT_EVERY = 60 * 60       # max once per hour
 FXTWITTER_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
@@ -136,7 +137,8 @@ def load_config() -> Dict[str, Any]:
         "fxtwitter_base": os.getenv("FXTWITTER_API_BASE", FXTWITTER_BASE_DEFAULT).strip().rstrip("/"),
         "weir_api_key": os.getenv("WEIR_API_KEY", "").strip(),
         "weir_base": os.getenv("WEIR_API_BASE", WEIR_BASE_DEFAULT).strip().rstrip("/"),
-        "weir_min_interval": _env_float("WEIR_MIN_INTERVAL_SECONDS", 300.0),
+        "weir_min_interval": _env_float("WEIR_MIN_INTERVAL_SECONDS", 120.0),
+        "fxtwitter_fail_threshold": max(1, int(_env_float("FXTWITTER_FAIL_THRESHOLD", float(FXTWITTER_FAIL_THRESHOLD)))),
         "twitter_api_keys": _env_list("TWITTER_API_KEYS"),
         "getxapi_base": os.getenv("GETXAPI_API_BASE", GETXAPI_BASE_DEFAULT).strip().rstrip("/"),
         "target_user_names": _env_list("TARGET_USER_NAMES", "Oyinlola6464"),
@@ -693,35 +695,108 @@ def _fxtwitter_body_snippet(res: Any) -> str:
     return str(text)[:180]
 
 
-async def fetch_fxtwitter(
+def _fx_headers() -> Dict[str, str]:
+    return {"User-Agent": USER_AGENT, "Accept": "application/json"}
+
+
+def _fx_id_cache(cfg: Dict[str, Any]) -> Dict[str, str]:
+    cache = cfg.get("_fx_user_id_cache")
+    if not isinstance(cache, dict):
+        cache = {}
+        cfg["_fx_user_id_cache"] = cache
+    return cache
+
+
+async def resolve_fxtwitter_user_id(
+    client: httpx.AsyncClient, cfg: Dict[str, Any], handle: str
+) -> str:
+    """Resolve and cache a handle's numeric user id via /2/profile/{handle}."""
+    raw_handle = str(handle or "").strip().lstrip("@")
+    if not raw_handle:
+        return ""
+    if raw_handle.lower().startswith("id:"):
+        bare = raw_handle[3:].strip()
+        return bare if bare.isdigit() else ""
+    cache = _fx_id_cache(cfg)
+    cached = cache.get(raw_handle.lower())
+    if cached:
+        return cached
+    base = cfg.get("fxtwitter_base", FXTWITTER_BASE_DEFAULT)
+    url = f"{base}/2/profile/{raw_handle}"
+    try:
+        res = await client.get(url, headers=_fx_headers(), timeout=FXTWITTER_TIMEOUT)
+    except Exception:
+        return ""
+    if res.status_code != 200:
+        return ""
+    try:
+        data = res.json()
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+    user = data.get("user") if isinstance(data.get("user"), dict) else (
+        inner.get("user") if isinstance(inner.get("user"), dict) else (
+            inner if inner else data
+        )
+    )
+    uid = str(user.get("id") or data.get("id") or data.get("user_id") or "").strip()
+    if uid.isdigit():
+        cache[raw_handle.lower()] = uid
+        return uid
+    return ""
+
+
+async def _fetch_fxtwitter_full(
     client: httpx.AsyncClient, cfg: Dict[str, Any], handle: str, media: bool = False
 ) -> tuple:
+    """Return (tweets, error, http_status) using the verified no-count FxTwitter format."""
     base = cfg.get("fxtwitter_base", FXTWITTER_BASE_DEFAULT)
     endpoint = "media" if media else "statuses"
-    url = f"{base}/2/profile/{handle}/{endpoint}"
-    full_url = f"{url}?count=20" + ("" if media else "&with_replies=1")
+    raw_handle = str(handle or "").strip().lstrip("@")
+    slug = raw_handle
+    fallback_slug = raw_handle
+    if raw_handle.lower().startswith("id:"):
+        fallback_slug = raw_handle
+    else:
+        uid = await resolve_fxtwitter_user_id(client, cfg, raw_handle)
+        if uid:
+            slug = f"id:{uid}"
+
+    async def _get(use_slug: str):
+        url = f"{base}/2/profile/{use_slug}/{endpoint}"
+        full_url = url if media else f"{url}?with_replies=1"
+        res = await client.get(full_url, headers=_fx_headers(), timeout=FXTWITTER_TIMEOUT)
+        return res, full_url
+
     try:
-        res = await client.get(
-            full_url,
-            headers={"User-Agent": USER_AGENT},
-            timeout=FXTWITTER_TIMEOUT,
-        )
+        res, full_url = await _get(slug)
     except Exception as e:
-        return [], f"fxtwitter request error url={full_url}: {e}"
+        return [], f"fxtwitter request error url={slug}: {e}", None
+
+    # If the id: route fails, retry once with the original handle slug.
+    if slug != fallback_slug and (res.status_code not in (200, 204) or _fx_json_code(res) not in (None, 200, 204)):
+        try:
+            res, full_url = await _get(fallback_slug)
+        except Exception as e:
+            return [], f"fxtwitter request error url={fallback_slug}: {e}", None
+
+    status = res.status_code
     # 204 No Content is a valid "no new posts" response: not an error and no body to parse.
-    if res.status_code == 204:
-        return [], None
-    if res.status_code != 200:
+    if status == 204:
+        return [], None, status
+    if status != 200:
         snippet = _fxtwitter_body_snippet(res)
-        return [], f"fxtwitter http {res.status_code} url={full_url} body={snippet!r}"
+        return [], f"fxtwitter http {status} url={full_url} body={snippet!r}", status
     try:
         data = res.json()
     except Exception:
         snippet = _fxtwitter_body_snippet(res)
-        return [], f"fxtwitter invalid json url={full_url} body={snippet!r}"
+        return [], f"fxtwitter invalid json url={full_url} body={snippet!r}", status
     if not isinstance(data, dict):
         snippet = _fxtwitter_body_snippet(res)
-        return [], f"fxtwitter unexpected payload url={full_url} body={snippet!r}"
+        return [], f"fxtwitter unexpected payload url={full_url} body={snippet!r}", status
     code_val = data.get("code")
     if code_val is not None:
         try:
@@ -730,25 +805,49 @@ async def fetch_fxtwitter(
             code_int = None
         if code_int not in (200, 204):
             snippet = _fxtwitter_body_snippet(res)
-            return [], f"fxtwitter json code {code_val} url={full_url} body={snippet!r}"
+            return [], f"fxtwitter json code {code_val} url={full_url} body={snippet!r}", status
     results = data.get("results")
     if not isinstance(results, list):
-        return [], None
+        return [], None, status
     profile = data.get("user") if isinstance(data.get("user"), dict) else {}
     if not profile and isinstance(data.get("profile"), dict):
         profile = data.get("profile")
     profile_id = str(profile.get("id") or data.get("user_id") or "").strip()
     tweets = []
+    target_lower = raw_handle.lower()
     for item in results:
         norm = normalize_fxtwitter(item)
         if not norm or norm["is_reply"]:
             continue
         if not norm.get("author_id") and profile_id.isdigit():
             norm["author_id"] = profile_id
+        # Reposts/quoted third-party items must not masquerade as the target's own drop.
+        if not raw_handle.lower().startswith("id:") and norm.get("author"):
+            if norm["author"].lstrip("@").lower() != target_lower:
+                continue
+        if norm.get("author_id") and not raw_handle.lower().startswith("id:"):
+            _fx_id_cache(cfg).setdefault(target_lower, norm["author_id"])
         norm["source"] = "fxtwitter"
-        norm["target_handle"] = str(handle)
+        norm["target_handle"] = raw_handle
         tweets.append(norm)
-    return tweets, None
+    return tweets, None, status
+
+
+def _fx_json_code(res: Any) -> Any:
+    try:
+        data = res.json()
+    except Exception:
+        return None
+    if isinstance(data, dict) and data.get("code") is not None:
+        return data.get("code")
+    return None
+
+
+async def fetch_fxtwitter(
+    client: httpx.AsyncClient, cfg: Dict[str, Any], handle: str, media: bool = False
+) -> tuple:
+    tweets, err, _status = await _fetch_fxtwitter_full(client, cfg, handle, media=media)
+    return tweets, err
 
 
 async def fetch_weir(
@@ -869,6 +968,7 @@ class XWatcher:
         self._handle_id_cache: Dict[str, str] = {}
         self._dispatched: Dict[str, float] = {}
         self._primary_fails = 0
+        self._statuses_consecutive_failures = 0
         self._fx_down_since: Optional[float] = None
         self._fx_last_alert = 0.0
         self._weir_last = 0.0
@@ -999,6 +1099,7 @@ class XWatcher:
             ):
                 if key and not key.startswith("id:"):
                     self._handle_id_cache[key] = author_id
+                    _fx_id_cache(self.cfg)[key] = author_id
             break
 
     @staticmethod
@@ -1011,16 +1112,30 @@ class XWatcher:
         if not handles:
             return False
         any_ok = False
+        statuses_ok_all = True
         for handle in handles:
-            res, err = await fetch_fxtwitter(self.client, self.cfg, handle, media=False)
+            res, err, status = await _fetch_fxtwitter_full(
+                self.client, self.cfg, handle, media=False
+            )
             if err:
+                statuses_ok_all = False
                 self.log(f"[x-watcher] fxtwitter {handle}: {err}")
                 if self._is_fx_404_500_error(err):
                     self.log(f"[x-watcher] fxtwitter {handle}: statuses failed; trying /media fallback")
-                    mres, merr = await fetch_fxtwitter(self.client, self.cfg, handle, media=True)
+                    mres, merr, mstatus = await _fetch_fxtwitter_full(
+                        self.client, self.cfg, handle, media=True
+                    )
                     if merr:
-                        self.log(f"[x-watcher] fxtwitter media fallback {handle}: {merr}")
+                        code = mstatus if mstatus is not None else "err"
+                        self.log(
+                            f"[x-watcher] fxtwitter media fallback {handle} "
+                            f"http={code} count=0 err={merr}"
+                        )
                     else:
+                        self.log(
+                            f"[x-watcher] fxtwitter media fallback {handle} "
+                            f"http={mstatus if mstatus is not None else 200} count={len(mres)}"
+                        )
                         any_ok = True
                         self._cache_author_ids(handle, mres)
                         tweets_out.extend(mres)
@@ -1030,12 +1145,23 @@ class XWatcher:
             tweets_out.extend(res)
             check_media = bool(self.cfg.get("fxtwitter_check_media")) or (cycle % 2 == 0)
             if check_media:
-                mres, merr = await fetch_fxtwitter(self.client, self.cfg, handle, media=True)
+                mres, merr, mstatus = await _fetch_fxtwitter_full(
+                    self.client, self.cfg, handle, media=True
+                )
                 if merr:
-                    self.log(f"[x-watcher] fxtwitter media {handle}: {merr}")
+                    code = mstatus if mstatus is not None else "err"
+                    self.log(f"[x-watcher] fxtwitter media {handle} http={code}: {merr}")
                 else:
+                    self.log(
+                        f"[x-watcher] fxtwitter media {handle} "
+                        f"http={mstatus if mstatus is not None else 200} count={len(mres)}"
+                    )
                     self._cache_author_ids(handle, mres)
                     tweets_out.extend(mres)
+        if statuses_ok_all:
+            self._statuses_consecutive_failures = 0
+        else:
+            self._statuses_consecutive_failures += 1
         return any_ok
 
     async def _update_fxtwitter_health(self, ok: bool) -> None:
@@ -1067,7 +1193,7 @@ class XWatcher:
     async def _poll_weir(self, tweets_out: List[Dict[str, Any]]) -> bool:
         if not self.cfg.get("weir_api_key"):
             return False
-        min_interval = max(300.0, float(self.cfg.get("weir_min_interval", 300.0)))
+        min_interval = max(120.0, float(self.cfg.get("weir_min_interval", 120.0)))
         now = time.time()
         if now - self._weir_last < min_interval:
             return False
@@ -1237,20 +1363,26 @@ class XWatcher:
         tweets: List[Dict[str, Any]] = []
         ok = False
 
+        statuses_healthy = True
         if primary == "fxtwitter":
             ok = await self._poll_fxtwitter(tweets, cycle)
-            await self._update_fxtwitter_health(ok)
+            statuses_healthy = self._statuses_consecutive_failures == 0
+            await self._update_fxtwitter_health(ok and statuses_healthy)
         elif primary == "weir":
             ok = await self._poll_weir(tweets)
         elif primary == "getxapi":
             ok = await self._poll_getxapi(tweets)
 
-        if ok:
+        primary_healthy = ok and statuses_healthy
+        if primary_healthy:
             self._primary_fails = 0
         else:
             self._primary_fails += 1
             interval = poll_interval_for(self.cfg)
-            if self._primary_fails < FXTWITTER_ESCALATE_AFTER:
+            threshold = max(
+                1, int(self.cfg.get("fxtwitter_fail_threshold", FXTWITTER_FAIL_THRESHOLD))
+            )
+            if not ok and self._primary_fails < threshold:
                 if primary == "fxtwitter":
                     backoff = max(FXTWITTER_FAIL_BACKOFF, interval)
                     has_backups = bool(
@@ -1265,17 +1397,19 @@ class XWatcher:
                         backoff = min(backoff, FXTWITTER_PEAK_NO_BACKUP_BACKOFF)
                     return backoff
                 return interval
-            # Escalate to backups only after 5 consecutive primary failures.
-            for backup in providers[1:]:
-                if backup == "weir":
-                    bok = await self._poll_weir(tweets)
-                elif backup == "getxapi":
-                    bok = await self._poll_getxapi(tweets)
-                else:
-                    continue
-                if bok:
-                    ok = True
-                    break
+            # Escalate to backups after the configured threshold of statuses failures,
+            # even when /media succeeded.
+            if self._primary_fails >= threshold:
+                for backup in providers[1:]:
+                    if backup == "weir":
+                        bok = await self._poll_weir(tweets)
+                    elif backup == "getxapi":
+                        bok = await self._poll_getxapi(tweets)
+                    else:
+                        continue
+                    if bok:
+                        ok = True
+                        break
 
         if ok:
             dedup: Dict[str, Dict[str, Any]] = {}
@@ -1308,6 +1442,15 @@ class XWatcher:
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(20.0, connect=10.0),
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        )
+        peak_range = cfg.get("peak_hours_wat", "9-23")
+        cur_hour = wat_hour()
+        is_peak = is_peak_wat(None, peak_range)
+        peak_secs = max(5.0, float(cfg.get("poll_interval", 20.0)))
+        offpeak_secs = max(10.0, float(cfg.get("offpeak_interval", 90.0)))
+        self.log(
+            f"[x-watcher] peak_hours={peak_range} WAT "
+            f"(current_hour={cur_hour} -> PEAK {peak_secs:g}s | OFFPEAK {offpeak_secs:g}s)"
         )
         self.log(
             f"[x-watcher] started providers={','.join(cfg.get('providers') or [])} "
